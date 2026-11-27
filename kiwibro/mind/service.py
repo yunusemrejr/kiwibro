@@ -372,8 +372,11 @@ class Mind:
         assert self._native is not None
         why = self._candidate_reason()
         server = None if why else self._native.direct_engine().loaded(NATIVE_MODEL)
-        return {"usable": not why, "running": server is not None, "pid": server.process.pid if server else None,
-                "reason": why, "engine": NATIVE_FORMAT}
+        status = {"usable": not why, "running": server is not None, "pid": server.process.pid if server else None,
+                  "reason": why, "engine": NATIVE_FORMAT}
+        if server is not None and server.draft is not None:
+            status["draft"] = server.draft
+        return status
 
     def describe(self) -> dict[str, Any]:
         if self.native_mode:
@@ -394,6 +397,8 @@ class Mind:
                     "capabilities": {"tools": model.tools, "thinking": model.thinking,
                                      "reasoning_effort": candidate.reasoning_effort},
                 }
+                if "draft" not in status and (draft := model.draft_status(reason=status["reason"])) is not None:
+                    details["draft"] = draft
                 if model.pack_adapters:
                     adapter = model.pack_adapters[0]
                     details["task_adapter"] = {"tasks": list(adapter.tasks), "scale": adapter.scale}

@@ -14,6 +14,44 @@ checks, and SQLite memory and notes. Chat, vision and schema-constrained memory 
 the authenticated local engine. A chat marked Private skips memory capture and extraction.
 [Architecture](ARCHITECTURE.md) · [Memory](MEMORY.md)
 
+## Swift experiment: Qwen3.5-2B with a block-diffusion draft
+
+Kiwi Mind Swift tested whether a 2B model could replace the E4B pack. Qwen3.5-2B mixes Gated
+DeltaNet layers, whose state stays the same size however long the context grows, with
+full-attention layers. The trunk was tuned with LoRA (rank 32, alpha 64, every language-model
+projection, 2 epochs, learning rate 2e-4) on a Colab L4. Training used 840 episodes from
+`scripts.mind.agent_corpus` across 21 task families plus the `agent_supplement` rows; loss
+counted only assistant turns. `scripts/mind/fit_qwen35.py` fits and merges the adapter.
+
+Its draft is [rasyosef/Qwen3.5-2B-DFlash2](https://huggingface.co/rasyosef/Qwen3.5-2B-DFlash2)
+at revision `c9aefeb`, converted to Q8_0. It reads hidden states from six trunk layers and
+fills a block of eight positions in one pass. A native pack declares it with a `draft` entry
+(file, type, the trunk's SHA-256, `n_max`, `p_min`); Kiwibro passes it to llama-server as
+`--spec-type draft-dflash2`, reports it under `draft` in `GET /api/mind`, and starts without it
+when the server fails with it.
+
+Next-action checks: 246 probes from 14 task families training never saw, greedy, thinking off,
+scored by `scripts.mind.replay_successor` on one CUDA llama.cpp b12443 build.
+
+| Model | Exact next actions | Right tool chosen |
+|---|---|---|
+| Gemma 4 E4B pack | 70 | 117 |
+| Qwen3.5-2B base | 56 | 100 |
+| Kiwi Mind Swift | 65 | 128 |
+
+On the Ryzen 5 7530U (integrated GPU, Vulkan, three fixed prompts, greedy), Swift generated
+14–22 tokens per second without the draft against 3.3–3.9 for the E4B pack, and read prompts
+about three times faster. The pack is 2.34 GB against 6.02 GB. With the draft, code reached
+22.7–26.5 tokens per second with 79 % of proposals accepted; the tuned trunk accepted only
+41–43 % on prose and HTML, against 92 % for the untuned base on HTML.
+
+In the app Swift answered faster but less reliably. A write, run and report turn took 20 s
+against 54 s for E4B, and both counted shapes in a test picture correctly. In three more
+script turns Swift once hard-coded the expected output, once reported values from a run that
+printed nothing, and reran finished work during answer-only corrections. The E4B pack stays the
+candidate; the Swift pack is published as a
+[variant](https://huggingface.co/yunusemrejr/kiwimind/tree/main/variants/qwen35-2b-swift).
+
 ## Desktop startup and long chats
 
 Opening the app queues a background load of the verified native model, including when no helper is selected. With automatic tool selection, the app waits for the first request to choose its tools. Reopening the window can start the model again after an idle unload.

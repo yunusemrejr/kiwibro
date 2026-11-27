@@ -60,6 +60,12 @@ def _sha256(path: Path, stop: threading.Event | None = None) -> str:
     return digest.hexdigest()
 
 
+def _file_stamp(stat: os.stat_result) -> tuple[int, ...]:
+    # Staged packs link to GGUF files outside the pack. A retargeted link
+    # must not reuse a checksum just because size and mtime still match.
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _safe_name(name: str) -> str:
     """A manifest path that stays inside the pack folder."""
     parts = Path(name).parts
@@ -131,18 +137,16 @@ class Pack:
         return self.dir / _safe_name(name)
 
     def _signature(self, manifest: dict[str, Any]) -> tuple[Any, ...]:
-        parts: list[Any] = [(self.dir / MANIFEST).stat().st_mtime_ns]
+        parts: list[Any] = [_file_stamp((self.dir / MANIFEST).stat())]
         for name in sorted(manifest["files"]):
             try:
-                stat = self.path(name).stat()
-                parts.append((name, stat.st_size, stat.st_mtime_ns))
+                parts.append((name, _file_stamp(self.path(name).stat())))
             except (OSError, PackError):
-                parts.append((name, None, None))
+                parts.append((name, None))
         return tuple(parts)
 
     def check(self) -> PackState:
-        """Whether the installed pack is complete and intact. Cheap after the first time: a file is only hashed
-        again when its size or modification time changed."""
+        """Whether the installed pack is intact, reusing hashes for unchanged file identities."""
         with self._lock:
             manifest = self.manifest()
             if manifest is None:
@@ -154,13 +158,20 @@ class Pack:
             if self._memo is not None and self._memo[0] == signature:
                 return self._memo[1]
             state = self._verify(manifest)
-            self._memo = (self._signature(manifest), state)
+            try:
+                if self._signature(manifest) != signature:
+                    return PackState(True, False, "The Kiwi Mind files changed while being checked. Try again.")
+            except OSError:
+                return PackState(False, False, "Kiwi Mind is not installed.")
+            self._memo = (signature, state)
             return state
 
     def _verify(self, manifest: dict[str, Any]) -> PackState:
         try:
             cache = json.loads((self.dir / CHECK_CACHE).read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            cache = {}
+        if not isinstance(cache, dict):
             cache = {}
         fresh: dict[str, Any] = {}
         for name, info in manifest["files"].items():
@@ -174,12 +185,15 @@ class Pack:
                 return PackState(True, False, f"Kiwi Mind is incomplete: {name} is missing.")
             if stat.st_size != expected:
                 return PackState(True, False, f"Kiwi Mind is incomplete: {name} has the wrong size.")
-            seen = cache.get(name) or {}
-            if not (seen.get("size") == stat.st_size and seen.get("mtime_ns") == stat.st_mtime_ns
-                    and seen.get("sha256") == digest):
-                if _sha256(path) != digest:
+            record = {"stat": list(_file_stamp(stat)), "sha256": digest}
+            if cache.get(name) != record:
+                try:
+                    actual = _sha256(path)
+                except OSError:
+                    return PackState(True, False, f"Kiwi Mind could not read {name}.")
+                if actual != digest:
                     return PackState(True, False, f"The Kiwi Mind files are damaged ({name}). Download them again.")
-            fresh[name] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest}
+            fresh[name] = record
         try:
             (self.dir / CHECK_CACHE).write_text(json.dumps(fresh), encoding="utf-8")
         except OSError:

@@ -1108,6 +1108,13 @@ class AgentManager:
                 turn, model, prepared, tool_list, round_index, text_mode=text_mode, nudge=review or None,
                 open_call=round_index == 0 and turn.kit_called_for and tool_list is not None,
             )
+            if review.endswith(plan.ANSWER_ONLY_FOLLOWUP) and result.tool_calls:
+                # The correction only asked for more words. Small models rerun finished work here and
+                # can change it; the tools stay offered so the cached prompt is reused, the calls are dropped.
+                log.info("turn %s round %s: dropped %s tool call(s) on an answer-only correction",
+                         turn.conversation_id, round_index, len(result.tool_calls))
+                result.tool_calls = []
+                turn.nudged = turn.nudged or not result.content.strip()  # the answer given before stands
             if not turn.nudged and toolcall.is_empty_reply(result.content, result.tool_calls):
                 # Small models sometimes stop with an empty reply (most often after tool
                 # results); one transient nudge (never stored) gets them going.

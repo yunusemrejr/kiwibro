@@ -4,6 +4,9 @@ All notable changes to Kiwibro are documented here.
 
 ## [Unreleased]
 
+- Native packs can declare a checksum-bound speculative draft (`dflash`, `dflash2`, `eagle3` and related types). Kiwibro starts without the draft when the server fails with it and reports its state in `GET /api/mind`.
+- Tool calls in a correction round that only asks for more words are dropped, so a small model cannot rerun finished work and change it.
+- Added `scripts/mind/fit_qwen35.py` for LoRA tuning of Qwen3.5 trunks on the agent curriculum. The Qwen3.5-2B Swift experiment and its measurements are in `docs/MIND-CANDIDATE.md`.
 - Native Kiwi Mind now loads in the background when the app reopens with no helper models installed. Automatic tool selection waits for the user's request before prefilling.
 - Long native chats use source-labelled excerpts when older messages would take several model calls to summarize. The app keeps the active tool exchange together and can retrieve exact earlier details from the full local transcript.
 

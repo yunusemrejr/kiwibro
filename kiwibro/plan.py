@@ -38,6 +38,8 @@ from . import config, directives, safety, workspaces
 
 MAX_STEPS = 8
 MAX_FOLLOWUPS = 2  # corrective rounds per turn when the model stops early
+# The last line of a corrective nudge that only asks for more words: tool calls in that round are dropped.
+ANSWER_ONLY_FOLLOWUP = "Add this to your reply now; no tool calls are needed."
 STEP_CHARS = 150
 MIN_DOC_BYTES = 40  # a document, report or summary shorter than this is not the deliverable
 
@@ -668,8 +670,7 @@ class TurnPlan:
         tools_needed = any(step.kind != "answer" for step, _why in problems)
         lines = ["The user's request is not finished. Still open:"]
         lines += [f"{step.index}. {step.short} → {why}; {step.hint()}" for step, why in problems]
-        lines.append("Do these now with your tools, then reply briefly." if tools_needed
-                     else "Add this to your reply now; no tool calls are needed.")
+        lines.append("Do these now with your tools, then reply briefly." if tools_needed else ANSWER_ONLY_FOLLOWUP)
         return "\n".join(lines)
 
     def settle(self, reply_text: str) -> None:

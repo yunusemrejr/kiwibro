@@ -15,7 +15,7 @@ import requests
 
 from .. import adapters, gguf
 from ..config import MEMORY_KINDS
-from ..engine import SOURCE_MIND, DirectEngine, LocalModel, loopback_request
+from ..engine import SOURCE_MIND, DirectEngine, LocalModel, PackDraft, loopback_request
 from ..llm import ADAPTERS_OFF, ChatResult, Completion, LLMClient, LLMError, TurnAborted
 from .conductor import Events, has_images
 from .pack import TRUNK3, Pack, PackError
@@ -255,6 +255,40 @@ def _pack_mtp(pack: Pack, manifest: dict, trunk: str, vision: str | None) -> str
     return str(path)
 
 
+def _pack_draft(pack: Pack, manifest: dict, trunk: str, vision: str | None) -> tuple[PackDraft | None, str | None]:
+    if "draft" not in manifest:
+        return None, None
+    if "mtp" in manifest:
+        return None, "A native pack cannot declare both draft and mtp."
+    entry = manifest["draft"]
+    if not isinstance(entry, dict):
+        return None, "The native draft must be an object."
+    filename = entry.get("file")
+    files = manifest["files"]
+    if not isinstance(filename, str) or not filename.endswith(".gguf") or filename not in files:
+        return None, "The native draft must name a checksummed GGUF file in this pack."
+    path = pack.path(filename).absolute()
+    target = path.resolve()
+    if target == pack.path(trunk).resolve() or (vision is not None and target == Path(vision).resolve()):
+        return None, "The native draft must be a separate GGUF file."
+    binding = entry.get("trunk_sha256")
+    if not isinstance(binding, str) or not _SHA256.fullmatch(binding) or binding != files[trunk]["sha256"]:
+        return None, "The native draft trunk_sha256 must match this trunk's exact SHA-256."
+    draft_type = entry.get("type")
+    if draft_type not in ("dflash", "dflash2", "dspark", "eagle3", "lilicorr"):
+        return None, "The native draft type is not supported."
+    n_max = entry.get("n_max")
+    if type(n_max) is not int or not 1 <= n_max <= 16:
+        return None, "The native draft n_max must be an integer from 1 to 16."
+    p_min = entry.get("p_min")
+    if "p_min" in entry and (type(p_min) not in (int, float) or not 0 <= p_min <= 1):
+        return None, "The native draft p_min must be a number from 0 to 1."
+    with_vision = entry.get("with_vision", False)
+    if type(with_vision) is not bool:
+        return None, "The native draft with_vision must be a boolean."
+    return PackDraft(str(path), draft_type, n_max, float(p_min) if p_min is not None else None, with_vision), None
+
+
 def describe_pack(pack: Pack) -> NativeModel:
     """Build an engine model from an independently verified native pack."""
     manifest = pack.manifest()
@@ -282,6 +316,7 @@ def describe_pack(pack: Pack) -> NativeModel:
         raise PackError("The native Kiwi Mind manifest must declare tool calling support.")
     thinking = capabilities.get("thinking") is True
     base = str(manifest.get("base") or "")
+    draft, draft_reason = _pack_draft(pack, manifest, trunk, projector)
     return NativeModel(
         LocalModel(
             id=NATIVE_MODEL, name="Kiwi Mind", path=str(pack.path(trunk)), projector=projector,
@@ -291,6 +326,7 @@ def describe_pack(pack: Pack) -> NativeModel:
             tools=True, thinking=thinking, thinking_toggle=thinking, source=SOURCE_MIND,
             pack_adapters=_pack_adapters(pack, manifest, trunk, projector),
             pack_mtp=_pack_mtp(pack, manifest, trunk, projector),
+            pack_draft=draft, pack_draft_reason=draft_reason,
         ),
         thinking and capabilities.get("reasoning_effort") is True,
         _expert_bank(manifest),

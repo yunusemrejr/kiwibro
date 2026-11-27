@@ -109,7 +109,20 @@ class _Crashed(EngineError):
     """The runtime exited before serving: the next runtime may still work."""
 
 
+class _PackDraftCrashed(_Crashed):
+    """The runtime could not start with the pack's generic draft."""
+
+
 # --- discovery: models ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PackDraft:
+    path: str
+    type: str
+    n_max: int
+    p_min: float | None
+    with_vision: bool
 
 
 @dataclass
@@ -133,6 +146,17 @@ class LocalModel:
     source: str = SOURCE_FOLDER
     pack_adapters: tuple[adapters_mod.Adapter, ...] = ()
     pack_mtp: str | None = None
+    pack_draft: PackDraft | None = None
+    pack_draft_reason: str | None = None
+
+    def draft_status(self, *, active: bool = False, reason: str | None = None) -> dict[str, Any] | None:
+        if self.pack_draft is None and self.pack_draft_reason is None:
+            return None
+        return {
+            "type": self.pack_draft.type if self.pack_draft else None,
+            "active": active,
+            "reason": None if active else self.pack_draft_reason or reason or "Kiwi Mind is not running.",
+        }
 
     @property
     def deletable(self) -> bool:
@@ -648,6 +672,7 @@ class Server:
     started_at: float = field(default_factory=time.time)
     last_used: float = field(default_factory=time.monotonic)
     in_flight: int = 0
+    draft: dict[str, Any] | None = None
 
     @property
     def url(self) -> str:
@@ -707,6 +732,26 @@ def _native_mtp_eligible(
         # Server-side MTP cannot opt out on individual requests that activate a LoRA.
         and all(adapter.scale == 0 for adapter in adapters)
     )
+
+
+def _draft_skip_reason(
+    model: LocalModel, flags: frozenset[str], *, speculative: bool, on_cpu: bool,
+) -> str | None:
+    draft = model.pack_draft
+    if draft is None or model.source != SOURCE_MIND or model.embeddings or model.pack_mtp:
+        return "This model cannot use a native draft."
+    if model.projector and (not flags or "--mmproj" in flags) and not draft.with_vision:
+        return "The native draft does not support the loaded vision projector."
+    required = {"--spec-type", "--spec-draft-model", "--spec-draft-n-max", "--spec-draft-ngl", "--flash-attn"}
+    if on_cpu:
+        required.add("--spec-draft-device")
+    if draft.p_min is not None:
+        required.add("--spec-draft-p-min")
+    if flags and not required <= flags:
+        return "This llama.cpp runtime lacks the required native draft options."
+    if not speculative:
+        return "Speculative decoding was disabled for this launch."
+    return None
 
 
 def idle_sleep_seconds() -> int:
@@ -792,6 +837,17 @@ def server_args(
                  "--spec-draft-n-max", "2", "--spec-draft-ngl", "0", "--spec-draft-device", "none"]
         if model.projector:
             args.append("--no-mmproj-offload")
+        return args
+
+    draft = model.pack_draft
+    if draft is not None and _draft_skip_reason(model, flags, speculative=speculative, on_cpu=on_cpu) is None:
+        args += ["--spec-type", f"draft-{draft.type}", "--spec-draft-model", draft.path,
+                 "--spec-draft-n-max", str(draft.n_max)]
+        if draft.p_min is not None:
+            args += ["--spec-draft-p-min", str(draft.p_min)]
+        args += ["--spec-draft-ngl", "0" if on_cpu else "999"]
+        if on_cpu:
+            args += ["--spec-draft-device", "none"]
         return args
 
     native_cpu_draft = (
@@ -1116,6 +1172,7 @@ class DirectEngine:
             raise EngineError(NO_RUNTIME)
         self._make_room(model)
         last: EngineError | None = None
+        draft_failed = False
         attempts = [(runtime, spec) for runtime in runtimes[:RUNTIME_TRIES] for spec in (True, False)]
         loras = self.adapters_for(model)
         if loras:  # an adapter that does not fit must never keep the model from starting
@@ -1132,12 +1189,15 @@ class DirectEngine:
                 log.info("direct engine: %s could not run %s%s: %s", runtime.label, model.id,
                          "" if speculative else " (no speculative decoding)", exc)
                 last = exc
+                draft_failed |= isinstance(exc, _PackDraftCrashed)
                 continue
             except EngineError as exc:
                 last = exc
                 if loras and model.id in self._managed:
                     continue  # optional managed adapter: retry the verified trunk alone
                 break
+            if draft_failed and server.draft and not server.draft["active"]:
+                server.draft = model.draft_status(reason="llama.cpp could not start with the native draft.")
             with self._lock:
                 self._servers[model.id] = server
             self._last_error = None
@@ -1172,6 +1232,12 @@ class DirectEngine:
             context_length=context_length, parallel=parallel, threads=threads, cache_ram_mb=self._cache_ram_mb(),
             speculative=speculative, offload=offload, adapters=loras, idle_sleep_s=idle_sleep_seconds(),
         )
+        draft_active = model.pack_draft is not None and not model.pack_mtp and "--spec-draft-model" in args
+        draft_reason = None
+        if model.pack_draft is not None and not draft_active:
+            on_cpu = offload is False or (offload is None and runtime.kind == "cpu")
+            draft_reason = _draft_skip_reason(model, flags, speculative=speculative, on_cpu=on_cpu)
+        draft_status = model.draft_status(active=draft_active, reason=draft_reason)
         log_path = self._log_path(model)
         gpu = devices[0].name if offload else ""
         log.info("direct engine: starting %s (%s, ctx %d, %d slots, %d threads%s)",
@@ -1191,13 +1257,17 @@ class DirectEngine:
         try:
             process = _SPAWNER.run(spawn)
         except OSError as exc:
-            raise _Crashed(f"Could not start llama.cpp: {exc}") from exc
-        server = Server(model, runtime, process, port, context_length, parallel, threads, log_path, gpu, tuple(loras))
+            crash = _PackDraftCrashed if draft_active else _Crashed
+            raise crash(f"Could not start llama.cpp: {exc}") from exc
+        server = Server(model, runtime, process, port, context_length, parallel, threads, log_path, gpu, tuple(loras),
+                        draft=draft_status)
         self._write_pid(server)
         try:
             self._wait_ready(server)
         except EngineError as exc:
             self._kill(server)
+            if draft_active:
+                raise _PackDraftCrashed(str(exc)) from exc
             if "--spec-draft-model" in args and not isinstance(exc, _Crashed):
                 raise _Crashed(str(exc)) from exc  # retry this runtime with the trunk alone
             raise
