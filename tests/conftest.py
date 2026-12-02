@@ -22,6 +22,12 @@ def hermetic_engine(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def private_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Code that falls back to the default data folder lands in a test folder, never in the user's own."""
+    monkeypatch.setenv("KIWIBRO_DATA_DIR", str(tmp_path_factory.mktemp("default-data")))
+
+
+@pytest.fixture(autouse=True)
 def no_search_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test sends a query to a real search engine.
 

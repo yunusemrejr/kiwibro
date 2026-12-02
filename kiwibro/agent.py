@@ -497,6 +497,17 @@ def _compact_parameters(schema: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _texts(value: Any) -> list[str]:
+    """Every text inside a tool call's arguments (the keys are names, not content)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _texts(item)]
+    if isinstance(value, (list, tuple)):
+        return [text for item in value for text in _texts(item)]
+    return []
+
+
 def _native_auto_names(turn: Turn | None) -> set[str] | None:
     """Scope simple, self-contained turns or retain the usual profile for open-ended work."""
     if turn is None or turn.goal or turn.attachments or turn.native_unscoped:
@@ -624,6 +635,7 @@ class Turn:
     sense_checked: int = 0  # sentences of the streaming reply already read
     reaction: Any = None  # reactions.Reaction when the message turns the last answer down
     evidence: list[str] = field(default_factory=list)  # what this turn's tools returned; the answer is checked against it
+    authored: list[str] = field(default_factory=list)  # the texts this turn's tools wrote or ran, spaces removed
     evidence_items: list[dict[str, Any]] = field(default_factory=list)  # search results, for showing them as found
     looked: dict[str, dict[str, Any]] = field(default_factory=dict)  # the figures of this turn's looks at the computer, by tool
     shown_before: str = ""  # the answer the user turned down (a redo lists what was not in it)
@@ -648,6 +660,7 @@ class Turn:
     steering_open: bool = True  # a steering note can still be queued; false once the turn has read its last one
     goal: str = ""  # goal mode (the message started with /goal): the goal, which is also the message the model sees
     goal_help: bool = False  # a bare /goal: answered by Kiwibro itself, no model is asked
+    scheduled: bool = False  # started by the schedule runner: nobody is there to approve a step
     pages: pageloop.Pages = field(default_factory=pageloop.Pages)  # the HTML pages this turn wrote, and their looks
     said_next: str = ""  # Kiwibro's line after a look: it opens the model's next message
     lifted: list[str] = field(default_factory=list)  # files of a finished kit that failed its look and may be changed again
@@ -714,28 +727,34 @@ class AgentManager:
         *,
         attachments: list[dict[str, Any]] | None = None,
         private: bool = False,
+        scheduled: bool = False,
     ) -> Turn:
-        if conversation_id:
-            conversation = self.db.get_conversation(conversation_id)
-            if conversation is None:
-                raise ConversationNotFound(conversation_id)
-        else:
-            conversation = workspaces.create_conversation(
-                self.db, self._settings(), title="New chat", model=model or self._settings().get("model"), private=private
-            )
-            conversation_id = conversation["id"]
-        lock = self._lock_for(conversation_id)
-        if not lock.acquire(blocking=False):
-            raise BusyError(conversation_id)
-        self._turn_activity_at = time.monotonic()
-        self._cancel_memory_extraction()  # a live reply gets the whole CPU
         is_goal, goal = pageloop.parse_goal(message)
-        turn = Turn(
-            conversation_id=conversation_id, message=goal if is_goal and goal else message, requested_model=model,
-            attachments=list(attachments or []), goal=goal, goal_help=is_goal and not goal,
-        )
         with self._locks_guard:
+            # Check global idleness and register the turn under the same lock as interactive starts.
+            if scheduled and self._turns:
+                raise BusyError(conversation_id)
+            if conversation_id and self.db.get_conversation(conversation_id) is None:
+                if not scheduled:
+                    raise ConversationNotFound(conversation_id)
+                conversation_id = None  # its chat was deleted: a new one takes the run, with that chat's privacy
+            if not conversation_id:
+                settings = self._settings()
+                conversation = workspaces.create_conversation(
+                    self.db, settings, title=f"Scheduled: {message[:40]}" if scheduled else "New chat",
+                    model=model or settings.get("model"), private=private,
+                )
+                conversation_id = conversation["id"]
+            lock = self._locks.setdefault(conversation_id, threading.Lock())
+            if not lock.acquire(blocking=False):
+                raise BusyError(conversation_id)
+            turn = Turn(
+                conversation_id=conversation_id, message=goal if is_goal and goal else message, requested_model=model,
+                attachments=list(attachments or []), goal=goal, goal_help=is_goal and not goal, scheduled=scheduled,
+            )
+            self._turn_activity_at = time.monotonic()
             self._turns[conversation_id] = turn
+        self._cancel_memory_extraction()  # a live reply gets the whole CPU
         thread = threading.Thread(
             target=self._run_turn,
             args=(turn,),
@@ -744,6 +763,24 @@ class AgentManager:
         )
         thread.start()
         return turn
+
+    def run_scheduled(self, entry: dict[str, Any]) -> tuple[str | None, str, str] | None:
+        """Run an ordinary turn and drain its events without an HTTP stream."""
+        try:
+            turn = self.start_chat(entry["conversation_id"], entry["prompt"], scheduled=True,
+                                   private=bool(entry.get("private")))
+        except BusyError:
+            return None
+        while turn.queue.get() is not None:
+            pass
+        event, info = turn.terminal or ("error", {})
+        if event == "error":
+            return turn.conversation_id, "", f"failed: {info.get('message') or 'No reply was generated'}"
+        if info.get("aborted"):
+            return turn.conversation_id, "", "failed: Turn stopped"
+        saved = self.db.get_message(turn.last_message_id) if turn.last_message_id else None
+        reply = (saved or {}).get("content", "")
+        return turn.conversation_id, reply, "ok" if reply.strip() else "failed: No reply was generated"
 
     def stop(self, conversation_id: str) -> bool:
         with self._locks_guard:
@@ -2836,6 +2873,18 @@ class AgentManager:
         turn.emit("delta", {"text": "\n\n" + left})
 
     @staticmethod
+    def _facts_now(turn: Turn) -> steer.Facts:
+        """The turn's facts as they stand now: how many tools ran, and no sum that the turn itself put into a
+        file or a command. "A file with the line x = 41 + 1" dictates text; it does not ask for 42, and a
+        reply held to 42 was made to report output the program never printed."""
+        def dictated(asked: str) -> bool:
+            whole = re.compile(rf"(?<![\w.]){re.escape(''.join(asked.split()))}(?!\w|\.\d)")
+            return any(whole.search(text) for text in turn.authored)
+
+        worked = tuple((asked, result) for asked, result in turn.facts.worked if not dictated(asked))
+        return replace(turn.facts, tools_ran=len(turn.tools_ok), worked=worked)
+
+    @staticmethod
     def _worked(turn: Turn) -> tuple[tuple[str, str], ...]:
         """The sums and letter counts in the message, done exactly in code: a small model gets them
         wrong with confidence."""
@@ -2970,25 +3019,56 @@ class AgentManager:
             if not native_mind:
                 tool_list = None
         budgets = inference.uses_budgets(profile, native_mind or self.llm.direct_on())
+        must_act = not answer_only and (round_index > 0 or (turn.plan is not None and bool(turn.plan.remaining())))
+
+        def request_fields(thinking: bool) -> dict[str, Any]:
+            fields = (inference.budget_payload(profile, think=thinking, must_act=must_act) if budgets
+                      else inference.reasoning_payload(profile, think=thinking))
+            if native_mind and not thinking:
+                # Some native templates still generate reasoning with a zero budget.
+                # Keep the user's Off setting and Auto's shallow turns off in the template.
+                fields = {**fields, **inference.NO_THINKING, "chat_template_kwargs": {"enable_thinking": False}}
+            return fields
+
+        def rendered(fields: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in fields.items() if k not in inference.BUDGET_KEYS}
+
+        # The native server has one slot, and its template renders the tool block and the thinking switch at the
+        # top of the prompt: a request that changes either has the whole prompt read again (measured on the
+        # laptop: 96 s and 112 s before the first word). ``held`` is that top as the slot holds it now.
+        held = inference.PREFIX_TRACKER.held(model, self.llm.mind_server()) if native_mind else None
+        catalog = None  # the whole tool block, for a request of this turn that offers no tools
+        if held is not None and not tool_list and not text_mode and turn.direct_image is None:
+            catalog = self._tool_list(model, settings, prepared.model_info)
         if turn.thinking is None:  # decided once per turn: with the server a flip re-prefills everything
+            previous, flip_reads = self._thinking.get(turn.conversation_id), 0 if budgets else prepared.used
+            limit = inference.SWITCH_PREFILL_TOKENS
+            sends = tool_list or catalog  # the tool block this request carries when the slot holds it
+            if held is not None and held.thinking is not None and held.salt == inference.top_salt(
+                sends, rendered(request_fields(held.thinking))
+            ):
+                # The slot holds this request's top with its switch as it is. The switch changes only where
+                # reading the prompt again is cheap; "on" and "off" in Settings stay absolute.
+                previous = held.thinking
+                flip_reads = prepared.used + self._tool_tokens(model, sends, prepared.model_info)
+                limit = inference.SPEEDS.switch_limit(model)
+                if previous and tool_list:
+                    # Thinking nobody asked for costs every round of a working turn; one reading ends it.
+                    flip_reads = 0
             turn.thinking = inference.turn_reasoning(
-                settings.get("reasoning"),
-                turn.message,
-                previous=self._thinking.get(turn.conversation_id),
-                prompt_tokens=0 if budgets else prepared.used,
+                settings.get("reasoning"), turn.message, previous=previous, prompt_tokens=flip_reads, limit=limit,
             )
             self._thinking[turn.conversation_id] = turn.thinking
         think = turn.thinking
-        must_act = not answer_only and (round_index > 0 or (turn.plan is not None and bool(turn.plan.remaining())))
-        if budgets:
-            extra = inference.budget_payload(profile, think=think, must_act=must_act)
-        else:
-            extra = inference.reasoning_payload(profile, think=think)
-        if native_mind and not think:
-            # Some native templates still generate reasoning with a zero budget.
-            # Keep the user's Off setting and Auto's shallow turns off in the template.
-            extra = {**extra, **inference.NO_THINKING, "chat_template_kwargs": {"enable_thinking": False}}
-        prompt_extra = {k: v for k, v in extra.items() if k not in inference.BUDGET_KEYS}  # what renders
+        extra = request_fields(think)
+        prompt_extra = rendered(extra)  # what renders
+        # Small talk and a plain answer offer no tools. Dropping the block would change the top of the prompt, and
+        # the next working turn would read it all again. Where the slot holds the block it stays, switched off.
+        muted: list[dict[str, Any]] | None = None
+        if catalog and held is not None and held.salt == inference.top_salt(catalog, prompt_extra):
+            window = int((prepared.model_info or {}).get("context") or 0)
+            if prepared.used + self._tool_tokens(model, catalog, prepared.model_info) + max_tokens <= window:
+                muted = catalog
         attempts = 0
         collapsed = False  # the reply collapsed once; this request recovers it
         kept = ""  # the good start of a reply that began repeating itself (continued, not redone)
@@ -3026,7 +3106,9 @@ class AgentManager:
                 limit = inference.THINK_BUDGET_CHARS if think and must_act and not no_thinking else 0
             turn.think_chars, turn.think_budget = 0, limit
             request_extra = {**request_extra, **self._adapter_extra(turn, model, prepared)}
-            if answer_only and tool_list:
+            request_tools = tool_list or muted
+            silent = bool(request_tools) and (answer_only or not tool_list)
+            if silent:
                 # Native llama.cpp keeps these schemas in the template and switches off tool parsing.
                 request_extra["tool_choice"] = "none"
             if turn.direct_image is not None:
@@ -3037,34 +3119,40 @@ class AgentManager:
             else:
                 # Prepared context appends stable message objects; only its changes need to be counted again.
                 reuse = inference.PREFIX_TRACKER.observe(
-                    model, messages, tool_list, prompt_extra, memo=None if text_mode else turn.prefix_memo,
+                    model, messages, request_tools, prompt_extra, memo=None if text_mode else turn.prefix_memo,
                 )
             turn.timer = inference.RoundTimer()
-            turn.stream_filter = toolcall.StreamFilter(additional_openers=_GEMMA_TOOL_MARKERS if answer_only else ())
+            no_calls = answer_only or silent  # nothing the reply writes is taken as a call
+            turn.stream_filter = toolcall.StreamFilter(additional_openers=_GEMMA_TOOL_MARKERS if no_calls else ())
             turn.stream_tail, turn.loop_checked, turn.sense_checked = "", 0, 0
             turn.native_tool_charge = (
-                self._tool_tokens(model, tool_list, prepared.model_info)
+                self._tool_tokens(model, request_tools, prepared.model_info)
                 if native_mind else 0
             )
+            if native_mind:
+                inference.PREFIX_TRACKER.release(model)  # in flight: what the slot holds is not known
             try:
                 # Kiwi Mind: this chat's cache slot and status line. A leading helper was announced above, once.
                 bind_turn(turn.conversation_id, None if model == turn.lead else turn.emit)
                 result = self.llm.stream_chat(
                     model=model,
                     messages=messages,
-                    tools=tool_list,
+                    tools=request_tools,
                     temperature=min(temperature, steer.RETRY_TEMPERATURE) if correction else temperature,
                     max_tokens=max_tokens,
                     on_delta=self._delta_callback(turn),
                     on_reasoning=self._reasoning_callback(turn),
-                    on_rewrite=self._rewrite_callback(turn, answer_only=answer_only),
+                    on_rewrite=self._rewrite_callback(turn, answer_only=no_calls),
                     abort=turn.abort,
                     extra=request_extra or None,
                     open_call=open_call,
                 )
                 turn.timer.finish()
+                if native_mind and turn.direct_image is None:
+                    switch = {k: request_extra[k] for k in ("chat_template_kwargs", "reasoning_effort") if k in request_extra}
+                    inference.PREFIX_TRACKER.hold(model, request_tools, {**prompt_extra, **switch}, self.llm.mind_server())
                 self._note_round(turn, round_index, think=think, reuse=reuse, result=result)
-                self._rescue_tool_calls(turn, result, settings, answer_only=answer_only)
+                self._rescue_tool_calls(turn, result, settings, answer_only=no_calls)
                 if kept:  # the stored reply is what the user saw: the good start, then the rest
                     result.content = f"{kept}\n\n{result.content.lstrip()}" if result.content.strip() else kept
                 return result
@@ -3116,6 +3204,9 @@ class AgentManager:
                 turn.emit("rewrite", {"text": turn.partial_text, "reasoning": ""})
                 turn.emit("status", {"phase": "thinking", "label": "It started repeating itself. Trying again"})
             except ContextLimitError:
+                if muted and not tool_list:  # the kept tool block did not fit after all: ask without it
+                    muted = None
+                    continue
                 if answer_only and tool_list:
                     tool_list = None
                     if turn.partial_text or turn.partial_reasoning:
@@ -3262,7 +3353,7 @@ class AgentManager:
         if len(turn.partial_text) > steer.EARLY_CHARS:
             return
         try:
-            facts = replace(turn.facts, tools_ran=len(turn.tools_ok))
+            facts = AgentManager._facts_now(turn)
             verdict, turn.sense_checked = steer.early(turn.partial_text, facts, turn.sense_checked)
         except Exception:  # reading must never break a reply
             log.warning("turn %s: sense check failed", turn.conversation_id, exc_info=True)
@@ -3851,7 +3942,7 @@ class AgentManager:
         if turn.facts is None or not (result.content or "").strip() or turn.abort.is_set():
             return result
         try:
-            facts = replace(turn.facts, tools_ran=len(turn.tools_ok))
+            facts = self._facts_now(turn)
             verdict = steer.review(result.content, facts, final=not result.tool_calls)
         except Exception:  # reading must never break a reply
             log.warning("turn %s: sense review failed", turn.conversation_id, exc_info=True)
@@ -4236,6 +4327,9 @@ class AgentManager:
             turn.tool_calls_made += 1
             if result.ok:
                 turn.tools_ok.append(item["name"])
+                spec = tools.TOOL_SPECS.get(item["name"])
+                if spec is None or spec.risk != "read":
+                    turn.authored.extend("".join(text.split()) for text in _texts(item["args"]))
                 if item["name"] == "note" and item["args"].get("action") in ("save", "append"):
                     added = str(item["args"].get("content") or "").strip() if item["args"].get("action") == "append" else ""
                     turn.done_note = (f"{result.content.rstrip('.')}: {added}." if added and len(added) <= 200
@@ -4585,6 +4679,16 @@ class AgentManager:
             stopped["result"].meta["repeated_missing_read"] = True
             return stopped
         requires = decision.mode == "ask"
+        if turn.scheduled and name == "schedule":  # whatever its permission: an unattended run never plans more of them
+            return refuse_shown(
+                "A scheduled run cannot change scheduled prompts. Answer the prompt itself.",
+                "Schedules are not changed by a scheduled run", spec.risk,
+            )
+        if requires and turn.scheduled:
+            return refuse_shown(
+                "This scheduled run cannot ask for approval; say what you would have done.",
+                "Approval unavailable in a scheduled run", spec.risk,
+            )
         # "Allow in this chat" covers the same kind of step only, and never one that can destroy data.
         allowed_here = requires and decision.can_always and decision.allow_key in self._chat_allowed.get(
             turn.conversation_id, ()

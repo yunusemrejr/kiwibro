@@ -248,6 +248,8 @@ class Readiness:
                   else "Getting ready", context_length=context)
         reuse = inference.PREFIX_TRACKER.observe(model, messages, tools, extra)
         started = time.monotonic()
+        if model == KIWIMIND:
+            inference.PREFIX_TRACKER.release(model)  # until it is read, what the slot holds is not known
         try:
             bind_turn(job.conversation_id)  # Kiwi Mind: warm this chat's own cache slot
             self.llm.prefill(model=model, messages=messages, tools=tools, extra=extra or None, abort=job.abort)
@@ -258,6 +260,8 @@ class Readiness:
             log.info("warm-up for %s failed: %s", model, exc.message)
             self._set(phase="error", detail=exc.message)
             return
+        if model == KIWIMIND:  # the turn that follows keeps to the tool block and thinking switch read here
+            inference.PREFIX_TRACKER.hold(model, tools, extra, self.llm.mind_server())
         elapsed_ms = int((time.monotonic() - started) * 1000)
         inference.SPEEDS.note(
             model,

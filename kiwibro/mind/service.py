@@ -105,9 +105,11 @@ class Mind:
     def download_pack(self, target: str) -> Pack | None:
         if target == "candidate" or (self.native_mode and target == "primary"):
             return self.candidate_pack
+        if target == "memory":  # the memory expert works beside either engine
+            return self.memory_pack
         if self.native_mode:
             return None
-        return {"primary": self.pack, "legacy": self.legacy_pack, "memory": self.memory_pack}.get(target)
+        return {"primary": self.pack, "legacy": self.legacy_pack}.get(target)
 
     def _candidate_installed(self) -> None:
         if self._native is not None:
@@ -148,6 +150,10 @@ class Mind:
         return self.memory_pack.path(MEMORY_FILE) if self.enabled and self.memory_pack.check().ok else None
 
     def _chat_busy(self) -> bool:
+        if self._native is not None:
+            server = self._native.direct_engine().loaded(NATIVE_MODEL)
+            if server is not None and server.in_flight > 0:
+                return True
         return self.host.in_flight() > 0 or self.legacy_host.in_flight() > 0
 
     # --- is it usable --------------------------------------------------------------
@@ -376,6 +382,8 @@ class Mind:
                   "reason": why, "engine": NATIVE_FORMAT}
         if server is not None and server.draft is not None:
             status["draft"] = server.draft
+        if self.memory_pack.manifest() is not None:
+            status["memory_expert"] = self.memory_expert.health()
         return status
 
     def describe(self) -> dict[str, Any]:
@@ -405,7 +413,9 @@ class Mind:
             return {**pack, **status, **details, "active": "candidate" if status["usable"] else None,
                     "node": None, "rss_bytes": _rss(status["pid"]) if status["pid"] else None,
                     "download_bytes": NATIVE_RELEASE_BYTES if self.candidate_pack.base_url == HF_URL else None,
-                    "helper": None, "download": self.candidate_pack.download_state()}
+                    "helper": None, "download": self.candidate_pack.download_state(),
+                    "memory_expert": {**self.memory_pack.describe(), **self.memory_expert.describe(),
+                                      "download": self.memory_pack.download_state()}}
         why = self.primary_reason()  # builds the parts for a pack that was put in place by hand
         legacy = self.legacy_pack.describe()
         using_legacy = bool(why) and legacy["ok"] and self.node()[0] is not None

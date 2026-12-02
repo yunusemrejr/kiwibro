@@ -446,6 +446,20 @@ parallel slot (4 by default); a background request in between did not evict a ch
   switch near the top, so a turn keeps one decision for all its rounds and `auto` only changes it
   between turns while the prompt is ≤ 1,500 tokens. Non-streaming utility calls (summaries,
   memory, titles, helpers) never think.
+- **One slot, one prompt top** (native Kiwi Mind). The native server runs one slot, and with the
+  vision part loaded llama.cpp keeps no RAM prompt cache, so the slot holds exactly one prompt.
+  The template renders the tool block and the thinking switch at its top: a request that changes
+  either reads the whole prompt again (measured on the laptop CPU with a 3.2k-token top: 96 s and
+  112 s before the first word). `PrefixTracker.hold` records the top the slot holds (tool block,
+  switch, server pid) after a warm-up and after each finished reply; it is forgotten when a
+  request starts, when a utility call uses the model, after 25 minutes or when the server is
+  another process. Whatever finished last holds the slot. While the slot holds a turn's top:
+  - `auto` counts the tool block in what a switch would read again, against 1,500 tokens or ten
+    seconds of the machine's measured reading speed (`SpeedBook.switch_limit`). On a slow CPU a
+    warm model keeps its switch; a turn that offers tools may still turn unasked thinking off,
+    because that thinking is paid in every round. `on` and `off` stay absolute.
+  - a turn that offers no tools (small talk) sends the held catalog with `tool_choice: "none"`
+    and takes no call from the reply, so the next working turn finds its tool block in place.
 - **Telemetry.** `done.inference` reports `ttft_ms`, `tokens_per_s`, the reused prompt tokens
   (`PrefixTracker`, an estimate; the exact figures come from llama.cpp's timings where present)
   and whether the turn thought; the UI shows it as one quiet line under the reply. Time to first
@@ -750,7 +764,9 @@ The following describes the earlier archived stack. [Archived model files](https
 - **Images.** A pack with vision layers answers pictures itself, under `see`. Without them,
   a picture goes to a helper that can see.
 - **Utility work.** The memory extractor marks eligible jobs with
-  `little.background("memory")`. The trained memory expert is preferred for these jobs.
+  `little.background("memory")`. The trained memory expert is preferred for these jobs, with
+  the native engine too: the main model has one slot, and a memory pass on it would replace the
+  chat's prompt there. The expert waits while the main model is answering.
   Summaries and other utility jobs use the active main model or the selected external helper.
 - **API.** `GET /api/mind` reports `usable`, `installed`, `version`, `bytes`, `engine`
   (`"llama"` or `"wasm"`), `vision`, `node` (null for a 3.x pack), the state of the host,
@@ -1055,6 +1071,24 @@ text.
 Follow-up searches are completed before they run (`research.anchor_query`): a query that only
 points at something ("how old is he") gets the subject the conversation is about added, when the
 subject is named in earlier messages.
+
+### Scheduled prompts (`schedule.py`)
+
+The `schedule` tool (actions `add`, `list`, `remove`, `pause`, `resume`; it asks before it changes
+anything) stores a prompt with a time: `in N minutes|hours`, `at HH:MM`, `YYYY-MM-DD HH:MM`,
+`every N minutes|hours` (five minutes at least), `daily at HH:MM`, `every WEEKDAY at HH:MM`.
+`ScheduleStore` keeps at most 50 entries of up to 2,000 characters in `schedules.json` in the data
+folder, written atomically. `ScheduleRunner` looks every 30 seconds and runs the oldest due entry
+as an ordinary turn in the conversation that created it (`AgentManager.run_scheduled`; if that
+chat was deleted, in a new one with the same privacy), one at a time and only while no reply is
+being written and the window has not been closed. The first line
+of the answer goes out as a desktop notice. An entry that came due while Kiwibro was closed runs
+once after the start; one that is more than a day late is moved to its next time instead.
+
+A scheduled turn runs with nobody there to approve it: a call that would ask for approval is
+refused with a result that says so, and the `schedule` tool itself is refused, so a scheduled
+prompt cannot create or change scheduled prompts. `GET /api/schedules` lists the entries;
+`PATCH` and `DELETE /api/schedules/<id>` pause, resume and remove one.
 
 ### Tool-call pipeline for small models
 

@@ -24,7 +24,7 @@ import requests
 
 from . import capabilities as caps
 from . import config
-from .inference import NO_THINKING
+from .inference import NO_THINKING, PREFIX_TRACKER
 from .mind import KIWIMIND
 
 log = logging.getLogger(__name__)
@@ -353,6 +353,11 @@ class LLMClient:
 
     def native_schema_tokens(self, tools: list[dict[str, Any]]) -> int | None:
         return self.mind().native_schema_tokens(tools)
+
+    def mind_server(self) -> int | None:
+        """The process that runs Kiwi Mind's model now, None while none does. A new one starts with an empty cache."""
+        pid = self.mind().health().get("pid")
+        return pid if isinstance(pid, int) else None
 
     def _mind_runtime(self) -> Any:
         """The llama.cpp build a Kiwi Mind 3 pack runs on (None when none is installed)."""
@@ -919,10 +924,22 @@ class LLMClient:
                 from .mind.native_generic import MEMORY_RESPONSE_FORMAT
 
                 job = current_job()
+                if job is not None and job.kind == "memory" and mind.memory_expert.available():
+                    # The trained 0.6B expert writes memory notes on two CPU threads, so the trunk and the
+                    # graphics chip stay with the reply. Without its file the trunk writes them, as below.
+                    expert = self._little_complete(messages, max_tokens, temperature, abort)
+                    if expert is not None:
+                        return expert
                 if job is not None and job.kind == "memory" and response_format is None:
                     response_format = MEMORY_RESPONSE_FORMAT
-                return mind.complete(messages, max_tokens=max_tokens, temperature=temperature, abort=abort,
-                                     response_format=response_format)
+                # This request takes the model's one slot. The slot holds what finished last, so the chat's
+                # prompt is forgotten when this starts and again when it ends.
+                PREFIX_TRACKER.release(KIWIMIND)
+                try:
+                    return mind.complete(messages, max_tokens=max_tokens, temperature=temperature, abort=abort,
+                                         response_format=response_format)
+                finally:
+                    PREFIX_TRACKER.release(KIWIMIND)
         if model in ("", KIWIMIND) and self.mind().usable():
             # Utility work goes to the selected helper when there is one, else to Kiwi Mind itself. A picture
             # put to Kiwi Mind by name is its own to look at when its pack has vision layers.

@@ -290,6 +290,7 @@ copy are listed as `rm` commands for you to run.
 | **Small-model tool calls** | Broken JSON, misspelled tool or argument names and out-of-range values are repaired against the schema; calls written as text (Hermes, Qwen, Llama, Mistral, DeepSeek, ReAct, JSON) are recovered; errors show the exact valid usage. Models without native tool support use a text protocol. |
 | **Web search** | Several engines in tiers, results merged and ranked by words and meaning, follow-up queries completed with their subject, a search budget so research does not circle. |
 | **Whole requests** | "Tell me about X, then search for Y, and write a doc at this location" becomes a checklist; the result is checked on disk before the turn ends. |
+| **Scheduled prompts** | "Every day at 09:00, summarise the news about solar panels" is kept and run on time in the chat it was asked in, with a desktop notice when the answer is there. Ask Kiwibro to list, pause, resume or remove them. A scheduled run can do what needs no approval and cannot schedule anything itself. |
 | **Documents** | A local full-text index of PDF, Word, ODT, EPUB, PowerPoint, Excel, HTML, Markdown, text, code, CSV and JSON. Very long tool output is stored there and read in pages. |
 | **Attachments** | Images, audio, video and documents by paste or drop. A vision model describes images when your model cannot see. |
 | **Thinking** | A *Think* control (auto / on / off) spends reasoning tokens only where they help, capped inside the request. |

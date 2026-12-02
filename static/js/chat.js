@@ -79,6 +79,7 @@ const ASSISTANT_PHRASE = {
   doc_add: "index documents in your workspace",
   doc_list: "list your documents",
   convert_document: "convert a document to another format",
+  schedule: "manage scheduled prompts",
   remote: "work on a remote server",
   workspace: "switch the working folder",
   undo_changes: "undo its recent file changes",

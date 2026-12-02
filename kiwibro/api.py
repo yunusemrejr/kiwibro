@@ -1204,6 +1204,50 @@ def modify_tasks_route() -> Response:
 
 
 
+# --- schedules --------------------------------------------------------------
+
+
+@bp.get("/api/schedules")
+def list_schedules() -> Response:
+    from .schedule import ScheduleStorageError
+
+    try:
+        return jsonify({"schedules": services().schedules.list()})
+    except ScheduleStorageError as exc:
+        raise ApiError("schedule_storage", str(exc), 500) from None
+
+
+@bp.delete("/api/schedules/<schedule_id>")
+def delete_schedule(schedule_id: str) -> Response:
+    from .schedule import ScheduleStorageError
+
+    try:
+        removed = services().schedules.remove(schedule_id)
+    except ScheduleStorageError as exc:
+        raise ApiError("schedule_storage", str(exc), 500) from None
+    if not removed:
+        raise ApiError("not_found", "Schedule not found.", 404)
+    return jsonify({"ok": True})
+
+
+@bp.patch("/api/schedules/<schedule_id>")
+def patch_schedule(schedule_id: str) -> Response:
+    from .schedule import ScheduleStorageError, local_now
+
+    data = _json_body()
+    if set(data) != {"enabled"} or type(data["enabled"]) is not bool:
+        raise ApiError("bad_request", "Send an enabled boolean.", 400)
+    try:
+        entry = services().schedules.set_enabled(schedule_id, data["enabled"], local_now())
+    except ScheduleStorageError as exc:
+        raise ApiError("schedule_storage", str(exc), 500) from None
+    except ValueError as exc:
+        raise ApiError("schedule_finished", str(exc), 409) from None
+    if entry is None:
+        raise ApiError("not_found", "Schedule not found.", 404)
+    return jsonify({"schedule": entry})
+
+
 # --- static shell -----------------------------------------------------------
 
 

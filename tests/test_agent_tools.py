@@ -53,7 +53,8 @@ def test_tool_profiles():
     # auto = one fixed set: the tool list renders before every message (KV-cache prefix)
     auto = tools.select_tool_names("auto")
     assert auto == [n for n in tools.tool_names() if n in tools.AUTO_TOOLS]
-    assert 12 <= len(auto) <= 24 and {"web_research", "grep_files", "browser"} <= set(auto)
+    assert 12 <= len(auto) <= 25 and {"web_research", "grep_files", "browser", "schedule"} <= set(auto)
+    assert config.permission_defaults()["schedule"] == "ask"
     settings = {"tool_profile": "auto", "autonomy": "supervised", "permissions": {"git": "deny"}}
     line = tools.more_tools_line(settings)
     assert "apply_patch" in line and "git" not in line.split(":", 1)[1].replace(",", " ").split()

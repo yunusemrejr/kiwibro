@@ -13,6 +13,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from . import codebase, components, config, delegate, desktop, knowledge, pagecheck, prompts, research, safety
@@ -990,6 +991,12 @@ def get_spec(name: str) -> ToolSpec:
     return spec
 
 
+def _data_dir(ctx: ToolContext) -> Path | None:
+    """The data folder this app's database lives in; None leaves the choice to the callee."""
+    path = getattr(getattr(getattr(ctx, "memory", None), "db", None), "path", None)
+    return Path(path).expanduser().resolve().parent if path else None
+
+
 def summary_for(name: str, args: dict[str, Any]) -> str:
     spec = TOOL_SPECS.get(name)
     if spec is None:
@@ -1040,7 +1047,7 @@ AUTO_TOOLS = (
     "read_file", "list_files", "grep_files", "write_file", "replace_in_file",
     "run_command", "run_python", "study_file", "undo_changes", "component",
     "remember", "note", "recall", "task_board", "doc_search", "doc_read",
-    "describe_image", "delegate", "calculate", "workspace",
+    "describe_image", "delegate", "calculate", "workspace", "schedule",
 )
 
 
@@ -1866,6 +1873,7 @@ def _execute_component(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             path=args.get("path"),
             conversation_id=ctx.conversation_id,
             replace=ctx.replace,
+            data_dir=_data_dir(ctx),  # the undo journal of this app's data, never the default folder's
         )
     return ToolResult(ok=True, content=content, preview=_preview(content))
 

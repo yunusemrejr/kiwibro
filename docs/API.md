@@ -627,6 +627,22 @@ tool: `title`, `notes`, `priority`, `depends_on` (add); `task_id`, `status`, `ti
 `priority` (update); `task_id` (delete); `only_done` (clear). Returns `{"ok": ..., "tasks": [...],
 "summary": "..."}`; `400` when `ok` is false (for example, a task id that does not exist).
 
+### `GET /api/schedules`
+Returns `{"schedules": [...]}` for prompts created by the `schedule` tool. Each entry includes
+`id`, `prompt`, `kind` (`once`, `interval`, `daily`, or `weekly`), its timing fields, `enabled`,
+`created_at`, `next_run`, `last_run`, `last_status`, and `conversation_id`. Run and creation
+timestamps are in epoch seconds; `next_run` is null for an expired one-time prompt. Prompts
+run only while Kiwibro is open.
+
+### `DELETE /api/schedules/<id>`
+Removes a schedule and returns `{"ok": true}`. It does not delete the conversation or stop
+a turn already in progress. Returns `404 not_found` for an unknown schedule.
+
+### `PATCH /api/schedules/<id>`
+Send `{"enabled": false}` to pause or `{"enabled": true}` to resume. Returns
+`{"schedule": {...}}`, `400 bad_request` for a malformed body, `404 not_found` for an unknown
+schedule, or `409 schedule_finished` if a finished one-time schedule cannot be resumed.
+
 ### `GET /api/terminals?conversation_id=`
 `{"ok": true, "terminals": [...]}`: the terminal sessions of a chat, newest first, without
 their output.
