@@ -7,9 +7,20 @@ all test files without each one importing it.
 
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
+import tempfile
+
 import pytest
 
-from test_backend import env  # noqa: F401  (re-exported fixture)
+# The task board picks its file when kiwibro is imported, so the default data folder is pointed at a
+# throwaway one before that import: no test run writes into the user's own Kiwibro data.
+_DEFAULT_DATA = tempfile.mkdtemp(prefix="kiwibro-tests-")
+os.environ["KIWIBRO_DATA_DIR"] = _DEFAULT_DATA
+atexit.register(shutil.rmtree, _DEFAULT_DATA, ignore_errors=True)
+
+from test_backend import env  # noqa: E402,F401  (re-exported fixture)
 
 
 @pytest.fixture(autouse=True)
