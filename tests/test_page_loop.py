@@ -67,7 +67,7 @@ def test_a_script_error_is_fixed_on_the_second_look(env: Env, chrome) -> None:
         prompts.LOOK_FIRST.format(file="index.html"),
         prompts.LOOK_BAD.format(problems='a script error stops the page ("Uncaught ReferenceError: spin is not defined", line 2)'),
         prompts.LOOK_AGAIN,
-        "It is good now: it loads without errors, it draws and it moves.",
+        "The browser confirmed that it loads without errors, it draws and it moves.",
         "I fixed the script.",
     ]
     cursor = 0
@@ -145,7 +145,7 @@ def test_a_finished_kit_that_passes_ends_with_good_now_then_the_kit_line(env: En
     events, _raw = chat_events(env, "make a 3d scene where a fox walks to a campfire")
     assert len(env.fake.stream_calls) == 1  # the model was asked once: the look and the last line are Kiwibro's
     last = messages(env, "assistant")[-1]
-    assert last["content"] == "It is good now: it loads without errors, it draws and it moves.\n\n" + prompts.KIT_MADE.format(files="fox/index.html")
+    assert last["content"] == "The browser confirmed that it loads without errors, it draws and it moves.\n\n" + prompts.KIT_MADE.format(files="fox/index.html")
     assert last["meta"]["kit"] == "web/scene-3d" and last["meta"]["files"] == ["fox/index.html"]
     assert shown(events).rstrip().endswith(prompts.KIT_MADE.format(files="fox/index.html"))
     assert len(looks(env)) == 1
@@ -179,7 +179,7 @@ def test_a_page_in_a_turn_with_a_plan_is_looked_at_too(env: Env, chrome) -> None
     assert [e for e in events if e[0] == "plan"], "the message made a plan"
     seen = looks(env)
     assert len(seen) == 2 and "script error" in seen[0]["content"] and "No problems found" in seen[1]["content"]
-    assert "It is good now" in messages(env, "assistant")[-1]["content"]
+    assert "The browser confirmed" in messages(env, "assistant")[-1]["content"]
 
 
 def test_a_kit_page_that_passed_or_another_file_is_never_written_over(env: Env, chrome) -> None:
@@ -202,7 +202,7 @@ def test_a_browser_that_is_missing_is_said_and_the_page_is_left_alone(env: Env, 
     events, _raw = chat_events(env, ASK)
     last = messages(env, "assistant")[-1]["content"]
     assert last == prompts.LOOK_BLIND.format(file="index.html", why="Chrome did not start") + "\n\nHere it is."
-    assert len(env.fake.stream_script) == 0 and "It is good now" not in shown(events)
+    assert len(env.fake.stream_script) == 0 and "The browser confirmed" not in shown(events)
 
 
 # --- /goal -----------------------------------------------------------------------------------------
@@ -259,8 +259,8 @@ def test_a_goal_page_that_does_not_look_like_the_goal_is_not_good(env: Env, chro
     assert "It does not look like what was asked: It shows a blue square." in seen[0]["content"]
     assert "No problems found" in seen[1]["content"] and "it looks like what was asked" in seen[1]["content"]
     last = [m["content"] for m in messages(env, "assistant")]
-    assert last[-1].startswith("It is good now: it loads without errors")
-    assert not any(t.startswith("Checked ") for t in last)  # "It is good now" was said: nothing is left to report
+    assert last[-1].startswith("The browser confirmed that it loads without errors")
+    assert not any(t.startswith("Checked ") for t in last)  # "The browser confirmed" was said: nothing is left to report
 
 
 def test_a_goal_line_reports_only_what_no_earlier_line_said(env: Env, chrome) -> None:
@@ -271,7 +271,7 @@ def test_a_goal_line_reports_only_what_no_earlier_line_said(env: Env, chrome) ->
     ]
     chat_events(env, "/goal a page with a spinning cube")
     said = [m["content"] for m in messages(env, "assistant")]
-    assert any(t.startswith("It is good now") for t in said)
+    assert any(t.startswith("The browser confirmed") for t in said)
     assert said[-1] == prompts.GOAL_CHECKED.format(files="words.py")  # the page was already reported
 
 

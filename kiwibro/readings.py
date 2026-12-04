@@ -24,9 +24,16 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from . import sense
+from . import adaptive, sense
 
 log = logging.getLogger(__name__)
+
+# Compatibility until adaptive exposes its process-wide accessor.
+_fallback_brain = adaptive.AdaptiveBrain()
+
+def brain():
+    shared = getattr(adaptive, "shared", None)
+    return shared() if callable(shared) else _fallback_brain
 
 # How sure a helper must be before code acts on it alone.
 WEB_SURE = 0.5  # search first when "asks for a search" and "needs live data" together reach this
@@ -49,6 +56,11 @@ class TurnReading:
     reading: Any = None
     shift: tuple[str, float] | None = None
     ranges: list[tuple[str, str]] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
+    threshold: float = NEW_TOPIC_SURE
+
+    def telemetry(self) -> dict[str, Any]:
+        return dict(self.details)
 
     def summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -92,14 +104,19 @@ def english_only_reply(reading) -> str:
     return ENGLISH_ONLY.format(named=f" (it reads as {name})" if name else "")
 
 
-def read(message: str, before: str = "") -> TurnReading:
+def read(message: str, before: str = "", *, model_id: str | None = None) -> TurnReading:
     """Everything the helpers say about a message; ``before`` is the previous exchange."""
     out = TurnReading()
+    if model_id:
+        out.threshold = brain().calibrated_threshold(model_id, "steer_failed", NEW_TOPIC_SURE)
     found = helpers()
     if found is None:
         return out
     try:
         out.reading = found.read(message)
+        scores = getattr(out.reading, "scores", {}).get("intent", {})
+        label, confidence, margin, entropy = sense.calibrate_probs(scores)
+        out.details = {"intent": label, "confidence": confidence, "margin": margin, "entropy": entropy}
         if before.strip() and found.has("Hshf"):
             out.shift = found.shift(before, message)
         phrases = out.reading.times if out.reading is not None else []
@@ -172,7 +189,7 @@ def worth_keeping(turn_reading: TurnReading) -> bool:
 
 
 def new_topic(turn_reading: TurnReading) -> bool:
-    return turn_reading.shift is not None and turn_reading.shift[0] == "new" and turn_reading.shift[1] >= NEW_TOPIC_SURE
+    return turn_reading.shift is not None and turn_reading.shift[0] == "new" and turn_reading.shift[1] >= turn_reading.threshold
 
 
 def follows_up(turn_reading: TurnReading) -> bool:

@@ -1356,7 +1356,18 @@ function handleStreamEvent(event, data, activeStream) {
     }
     case "status": {
       const label = data.label || PHASE_LABELS[data.phase] || "";
-      if (label) chatView.setStatus(label);
+      if (label) {
+        chatView.setStatus(label);
+        window.KiwiSensePanel?.setStreaming(true, null, label);
+      }
+      break;
+    }
+    case "sense": {
+      const trace = data?.trace || data;
+      if (trace) {
+        chatView.setSense?.(trace);
+        window.KiwiSensePanel?.setStreaming(true, trace, data?.status || "");
+      }
       break;
     }
     case "delta":
@@ -1373,12 +1384,14 @@ function handleStreamEvent(event, data, activeStream) {
       break;
     case "tool_call":
       chatView.addToolCall(data);
+      window.KiwiSensePanel?.setStreaming(true, null, `Running ${data?.name || "tool"}`);
       break;
     case "tool_result":
       chatView.addToolResult(data);
       break;
     case "approval":
       chatView.addApproval(data);
+      window.KiwiSensePanel?.setStreaming(true, null, "Waiting for approval");
       break;
     case "context":
       updateContext(data);
@@ -1408,10 +1421,12 @@ function handleStreamEvent(event, data, activeStream) {
       if (data.id && data.title) updateConversationTitle(data.id, data.title);
       break;
     case "done":
+      window.KiwiSensePanel?.setStreaming(false);
       chatView.finishDone({
         aborted: Boolean(data.aborted),
         steered: Array.isArray(data.inference?.steered) ? data.inference.steered : [],
         acted: data.inference?.acted_instead || "",
+        shownFiles: Array.isArray(data.shown_files) ? data.shown_files : [],
       });
       inferenceUI.onDone(data);
       scheduleConversationRefresh();
@@ -1419,6 +1434,7 @@ function handleStreamEvent(event, data, activeStream) {
       showFiles.refresh();
       break;
     case "error":
+      window.KiwiSensePanel?.setStreaming(false);
       chatView.showError(data.message || "Something went wrong. Try again.", { retry: true });
       if (data.code === "busy") toast("This chat is already replying", { tone: "error" });
       break;
@@ -2071,14 +2087,6 @@ function initShortcuts() {
     if (mod && !event.altKey && event.key.toLowerCase() === "n") {
       event.preventDefault();
       newChat();
-      return;
-    }
-    if (mod && !event.altKey && event.key.toLowerCase() === "k") {
-      event.preventDefault();
-      if (!state.drawerOpen && isMobile()) setDrawer(true);
-      if (els.app.dataset.sidebar === "hidden" && !isMobile()) toggleSidebar();
-      els.convSearch?.focus();
-      els.convSearch?.select();
       return;
     }
     if (mod && !event.altKey && (event.key === "," || event.code === "Comma")) {

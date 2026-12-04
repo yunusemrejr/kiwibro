@@ -92,3 +92,135 @@ def told(found: list[tuple[str, tuple[str, ...]]], newest: Any = None) -> str:
     """The answer in the saved fact's own words."""
     fact = found[0][0] if newest is None else newest
     return f"From what you told me: {to_the_user(fact)}."
+
+# Shared local retrieval primitives. The cache is process-local and bounded; callers
+# supply stable document IDs and the current text so edits invalidate old vectors.
+from array import array
+from collections import Counter, OrderedDict
+from math import exp, log1p, sqrt, sumprod
+from threading import Lock
+
+
+def bm25_scores(query_tokens, docs_tokens, *, k1=1.5, b=0.75):
+    docs = [Counter(doc) for doc in docs_tokens]
+    n = len(docs)
+    if not n:
+        return []
+    lengths = [sum(doc.values()) for doc in docs]
+    avg = sum(lengths) / n or 1.0
+    query = set(query_tokens)
+    frequencies = Counter(token for doc in docs for token in query if token in doc)
+    weights = {token: log1p((n - count + 0.5) / (count + 0.5)) for token, count in frequencies.items()}
+    scores = []
+    for doc, length in zip(docs, lengths):
+        norm = k1 * (1 - b + b * length / avg)
+        scores.append(sum(weights[t] * doc[t] * (k1 + 1) / (doc[t] + norm) for t in weights if doc[t]))
+    return scores
+
+
+def rrf_fuse(ranked_lists: list[list[str]], *, k: int = 60, weights: list[float] | None = None) -> dict[str, float]:
+    if k < 0 or (weights is not None and len(weights) != len(ranked_lists)):
+        raise ValueError('invalid RRF parameters')
+    scores: dict[str, float] = {}
+    for ranking, weight in zip(ranked_lists, weights if weights is not None else [1.0] * len(ranked_lists)):
+        seen = set()
+        for rank, item in enumerate(ranking, 1):
+            if item not in seen:
+                scores[item] = scores.get(item, 0.0) + weight / (k + rank)
+                seen.add(item)
+    return scores
+
+
+def ebbinghaus_decay(age_days: float, *, use_count: int = 0, pinned: bool = False, half_life_days: float = 21.0) -> float:
+    if half_life_days <= 0:
+        raise ValueError('half_life_days must be positive')
+    if pinned:
+        return 1.0
+    lifetime = half_life_days * (1 + log1p(max(0, use_count)))
+    return 0.15 + 0.85 * exp(-0.6931471805599453 * max(0.0, age_days) / lifetime)
+
+
+def mmr_select(candidates, *, score_fn, sim_fn, k: int, lambda_param: float = 0.72) -> list:
+    if not 0 <= lambda_param <= 1:
+        raise ValueError('lambda_param must be between 0 and 1')
+    remaining = list(candidates)
+    scores = [score_fn(item) for item in remaining]
+    similarities = [0.0] * len(remaining)
+    selected = []
+    while remaining and len(selected) < max(0, k):
+        index = max(range(len(remaining)), key=lambda i: lambda_param * scores[i] - (1 - lambda_param) * similarities[i])
+        chosen = remaining.pop(index)
+        scores.pop(index)
+        similarities.pop(index)
+        selected.append(chosen)
+        for i, item in enumerate(remaining):
+            similarities[i] = max(similarities[i], sim_fn(chosen, item))
+    return selected
+
+
+class EmbeddingCache:
+    """Thread-safe LRU keyed by document identity and text content."""
+    def __init__(self, max_size=2048):
+        if max_size < 1:
+            raise ValueError('max_size must be positive')
+        self.max_size = max_size
+        self._entries = OrderedDict()
+        self._lock = Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def get_or_compute(self, doc_id, text, embed):
+        # Retaining the actual text avoids hash collisions and detects edits reliably.
+        key = (doc_id, text)
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                self.hits += 1
+                return self._entries[key]
+            self.misses += 1
+            value = embed(text)
+            self._entries[key] = value
+            if len(self._entries) > self.max_size:
+                self._entries.popitem(last=False)
+            return value
+
+    def get_or_embed(self, doc_id, text, embed):
+        """The unit vector of ``text`` as a compact ``array('f')``, embedded once per text.
+
+        Stored normalized so the dense pass and MMR only ever need a dot product
+        (``cosine``), and float32 so hundreds of memories stay small in memory.
+        ``None`` (text the embeddings cannot read) is cached too: it is a real answer.
+        """
+        return self.get_or_compute(doc_id, text, lambda value: _unit(embed(value)))
+
+
+def _unit(vector):
+    """A unit ``array('f')`` of a vector (float32 keeps hundreds of memories small), or None."""
+    if vector is None:
+        return None
+    values = array('f', vector)
+    norm = sqrt(sumprod(values, values))
+    if norm > 0:
+        for index, value in enumerate(values):
+            values[index] = value / norm
+    return values
+
+
+def sense_vector(cache, reader, doc_id, text, preprocess=None):
+    """The meaning of ``text`` as read by Kiwi Sense, unit-normalized and cached per document.
+
+    Nothing when the embeddings do not read the text: fewer than half its words known
+    (``coverage``) is not something to rank closeness on, and a memory it cannot read
+    never becomes a dense hit.
+    """
+    def embed(value):
+        value = preprocess(value) if preprocess else value
+        return reader.embed(value) if reader.coverage(value) >= 0.5 else None
+    return cache.get_or_embed((id(reader), doc_id), text, embed)
+
+
+def cosine(a, b):
+    """Cosine of two unit vectors: a dot product, 0.0 when either is missing."""
+    if a is None or b is None or len(a) != len(b):
+        return 0.0
+    return sumprod(a, b)

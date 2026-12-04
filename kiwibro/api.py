@@ -12,10 +12,11 @@ from urllib.parse import quote
 from flask import Blueprint, Response, current_app, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 
-from . import config, connectivity, desktop, media, preview, routing, safemode, safecopy, safety, workspaces
+from . import config, connectivity, desktop, inference, media, preview, readings, routing, safemode, safecopy, safety, sense, terms, workspaces
 from .agent import BusyError, ConversationNotFound
 from .llm import LLMError
 from .sandbox import SandboxError, Workspace
+from .sense.helpers import INTENTS
 
 log = logging.getLogger(__name__)
 
@@ -182,6 +183,37 @@ def _window_seen() -> None:
     presence = current_app.extensions.get("kiwibro_presence")
     if presence is not None:
         presence.seen()
+
+
+@bp.get("/api/sense/status")
+def sense_status() -> Response:
+    reader = sense.shared()
+    memory = services().memory
+    return jsonify({"sense": {"available": reader is not None, "engine": reader.engine if reader else None},
+                    "adaptive": readings.brain().snapshot(),
+                    "hybrid_retrieval": {"available": callable(getattr(memory, "retrieve_with_trace", None))}})
+
+
+@bp.post("/api/sense/analyze")
+def sense_analyze() -> Response:
+    data = _json_body()
+    text = data.get("text")
+    if not isinstance(text, str) or len(text) > 16000:
+        raise ApiError("bad_request", "text must be a string of at most 16000 characters.", 400)
+    reader = sense.shared()
+    raw = reader.head_text("Hmsg", sense.normalize(text)) if reader else None
+    probs = dict(zip(INTENTS, sense.softmax(raw[:len(INTENTS)]))) if raw else {}
+    intent, confidence, margin, entropy = sense.calibrate_probs(probs)
+    detail = {"intent": intent, "confidence": confidence, "entropy": entropy}
+    estimate = inference.adaptive_budget(text, sense_reading={"intent": intent, "sure": {"intent": confidence}})
+    language = readings.language(text)
+    # Search is read-only: draft analysis must not mark memories as used.
+    words = list(terms.key_terms(text))[:4]
+    matches = services().db.search_memories(" ".join(words), 12) if words else []
+    return jsonify({"intent": detail.get("intent"), "confidence": detail.get("confidence", 0.0),
+                    "entropy": detail.get("entropy", 0.0), "language": getattr(language, "code", "en"),
+                    "complexity": estimate["score"], "budget": estimate["budget"],
+                    "memory_matches": len(matches)})
 
 
 @bp.get("/api/version")

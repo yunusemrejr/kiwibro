@@ -20,7 +20,7 @@ from .delegate import DelegateError
 from .desktop import DesktopError
 from .llm import LLMClient
 from .memory import MemoryEngine
-from .sandbox import TERMINALS, SandboxError, Workspace
+from .sandbox import MAX_WRITE_BYTES, TERMINALS, SandboxError, Workspace
 from .search import BROWSE_MAX_LINKS, SearchEngine, SearchError
 
 log = logging.getLogger(__name__)
@@ -1661,6 +1661,15 @@ def _execute(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
             target = ctx.workspace.resolve(args["path"])
             old_bytes = target.stat().st_size if target.is_file() else 0
+            if target.is_file() and old_bytes <= MAX_WRITE_BYTES:
+                payload = args["content"].encode("utf-8")
+                if len(payload) == old_bytes:
+                    with target.open("rb") as current:
+                        if current.read(old_bytes + 1) == payload:
+                            path = ctx.workspace.public(target)
+                            message = f"{path} already contains those exact bytes. No change was made."
+                            return ToolResult(ok=True, content=message, preview=message,
+                                              meta={"path": path, "bytes": old_bytes, "changed": False})
         except (SandboxError, OSError):  # the write itself reports a path it cannot use
             old_bytes = 0
         written = ctx.workspace.write_file(args["path"], args["content"])

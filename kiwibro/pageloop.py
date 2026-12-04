@@ -20,12 +20,46 @@ GOAL_LOOKS = 8
 GOAL_REVIEWS = 3  # end-of-turn reviews of work that is not a page, in a goal turn
 STYLES = (".css", ".js", ".mjs")  # a changed one next to a known page makes that page due again
 _GOAL = re.compile(r"/goal(?:\s+(.*))?", re.IGNORECASE | re.DOTALL)
+_FEEDBACK = re.compile(
+    r"^\W*(?:(?:(?:it|this|(?:the|this)\s+(?:page|scene|animation))\s+)?"
+    r"(?:looks?\s+(?:bad|wrong|broken|off|terrible|awful)\b|"
+    r"(?:doesn't|doesnt|does\s+not|isn't|isnt|is\s+not)\s+(?:move|moving|dance|dancing|working)\b)"
+    r"|(?:pure\s+)?slop\W*$)", re.IGNORECASE,
+)
+_STATIC = re.compile(
+    r"\b(?:make\s+(?:it|the\s+(?:scene|page))\s+static|"
+    r"stop\s+(?:it\s+from\s+moving|animating)|(?:no|without|remove\s+the)\s+(?:motion|animation)\s*[.!?]*$)",
+    re.IGNORECASE,
+)
 
 
 def parse_goal(message: str) -> tuple[bool, str]:
     """Is this a ``/goal`` message, and what is the goal after it ("" for a bare ``/goal``)?"""
     found = _GOAL.fullmatch((message or "").strip())
     return (True, (found.group(1) or "").strip()) if found else (False, "")
+
+
+def visual_feedback(message: str) -> bool:
+    return bool(_FEEDBACK.search(message.strip()))
+
+
+@dataclass(frozen=True)
+class Brief:
+    request: str
+    path: str = ""
+    goal: bool = False
+
+    def requires_motion(self, message: str) -> bool:
+        return not _STATIC.search(message) and (
+            pagecheck.wants_motion(message) or pagecheck.wants_motion(self.request)
+        )
+
+    def note(self) -> str:
+        file = f" Continue the existing workspace file `{self.path}`." if self.path else ""
+        return (
+            f"## Original visual request\n{self.request[:650]}\n"
+            f"Keep its subject, output medium and motion unless the current instruction changes them.{file}"
+        )
 
 
 @dataclass
@@ -40,7 +74,8 @@ class Page:
     looks: int = 0
     findings: list[dict[str, str]] = field(default_factory=list)  # the problems of the latest look
     confirmed: list[str] = field(default_factory=list)  # what the latest look found to be right
-    said: bool = False  # Kiwibro has said how the latest look ended ("It is good now", "I stopped"), so a goal line leaves it out
+    inconclusive: bool = False
+    said: bool = False  # the latest look was already reported in the chat
 
 
 @dataclass

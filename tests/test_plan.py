@@ -90,6 +90,80 @@ def test_plain_chat_and_single_questions_get_no_plan(home: Path, tmp_path: Path)
         assert plan.build(message, tmp_path) is None, message
 
 
+@pytest.mark.parametrize("message", [
+    "create an animated html kiwi that dances",
+    "create an animated kiwi for me in html",
+    "make me a single animated HTML kiwi",
+    "Build a single HTML page from app.py using inline CSS",
+])
+def test_an_unnamed_html_deliverable_gets_a_write_step(tmp_path: Path, message: str) -> None:
+    built = plan.build(message, tmp_path)
+    assert plan.html_artifact_request(message)
+    assert len(built.steps) == 1 and built.steps[0].kind == "write"
+    assert built.steps[0].target is None
+    assert "save an HTML file" in built.note()
+    assert "The user's request is not finished." in built.followup("I'll create the animation.")
+
+
+@pytest.mark.parametrize("message", [
+    "write HTML illustrating a kiwi here in this chat, code only",
+    "create kiwi.html. Only paste the code in chat.",
+    "create kiwi.html and just paste it here.",
+    "Write the animation HTML inline",
+])
+def test_inline_html_does_not_create_a_write_step(tmp_path: Path, message: str) -> None:
+    assert plan.inline_artifact_request(message)
+    assert not plan.html_artifact_request(message)
+    assert plan.build(message, tmp_path) is None
+
+
+def test_an_html_explanation_and_a_markdown_file_are_not_html_artifacts(tmp_path: Path) -> None:
+    explanation = "Explain how to create an animated HTML page named kiwi.html."
+    assert not plan.html_artifact_request(explanation)
+    assert plan.build(explanation, tmp_path) is None
+    built = plan.build("Write notes.md about HTML canvas.", tmp_path)
+    assert built.steps[0].target.path == tmp_path / "notes.md"
+    assert not built.steps[0].html
+
+
+def test_a_write_requires_a_usable_artifact_and_can_be_reopened(tmp_path: Path) -> None:
+    built = plan.build("Create an animated HTML kiwi that dances.", tmp_path)
+    other = tmp_path / "notes.txt"
+    other.write_text("Some of the notes.")
+    html = tmp_path / "kiwi.html"
+    html.touch()
+    for written in (None, other, html):
+        assert not built.observe("write_file", {}, True, written)
+        assert built.remaining() and not built.statuses()[0]["done"]
+    html.write_text("<p>Kiwi</p>")
+    assert built.observe("write_file", {}, True, html)
+    assert not built.remaining()
+    assert built.observe("replace_in_file", {}, False, html)
+    assert "Not finished" in built.summary_line("Done.")
+    assert built.observe("replace_in_file", {}, True, html)
+    html.unlink()
+    assert built.remaining() and not built.statuses()[0]["done"]
+
+
+def test_nested_outputs_and_short_revisions_keep_the_exact_target(tmp_path: Path) -> None:
+    folder = tmp_path / "scenes"
+    folder.mkdir()
+    expected = folder / "kiwi.html"
+    expected.write_text("<p>Kiwi</p>")
+    wrong = tmp_path / "kiwi.html"
+    wrong.write_text("<p>Wrong page</p>")
+    built = plan.build("Create scenes/kiwi.html with a dancing kiwi", tmp_path)
+    assert built.steps[0].target.path == expected
+    revised = plan.artifact_revision("Redesign it so the kiwi looks like a bird", tmp_path, "scenes/kiwi.html")
+    assert revised.steps[0].text == "Redesign it so the kiwi looks like a bird"
+    for tracked in (built, revised):
+        assert not tracked.observe("write_file", {}, True, wrong)
+        assert tracked.observe("write_file", {}, True, expected)
+    assert plan.artifact_revision("Change the file name", tmp_path, "scenes/kiwi.html") is None
+    assert plan.artifact_revision("Redesign it", tmp_path, "missing.html") is None
+    assert plan.artifact_revision("Redesign it, code only", tmp_path, "scenes/kiwi.html") is None
+
+
 def test_constraints_are_not_answers_to_check(home: Path, tmp_path: Path) -> None:
     built = plan.build("Create a.txt containing kiwi. Make sure it ends with a newline.", tmp_path)
     assert [s.kind for s in built.steps] == ["write", "other"]

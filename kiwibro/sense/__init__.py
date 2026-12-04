@@ -22,6 +22,7 @@ import os
 import re
 import threading
 import unicodedata
+from array import array
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -101,6 +102,105 @@ def softmax(scores: list[float]) -> list[float]:
     return [weight / total for weight in weights]
 
 
+def calibrate_probs(probs: dict[str, float], temperature: float = 1.0) -> tuple[str | None, float, float, float]:
+    """Temperature-scale a probability distribution; empty input is unknown."""
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature must be finite and positive")
+    if not probs:
+        return None, 0.0, 0.0, 0.0
+    if any(not math.isfinite(p) or p < 0 for p in probs.values()) or not any(probs.values()):
+        raise ValueError("probabilities must be finite, nonnegative and have positive mass")
+    logs = [math.log(p) if p else -math.inf for p in probs.values()]
+    highest = max(logs)
+    logs = [(p - highest) / temperature if p != -math.inf else p for p in logs]
+    scaled = softmax(logs)
+    order = sorted(range(len(scaled)), key=scaled.__getitem__, reverse=True)
+    top = scaled[order[0]]
+    margin = top - (scaled[order[1]] if len(order) > 1 else 0.0)
+    entropy = -sum(p * math.log(p) for p in scaled if p) / math.log(len(scaled)) if len(scaled) > 1 else 0.0
+    return list(probs)[order[0]], top, margin, min(1.0, max(0.0, entropy))
+
+
+class VectorIndex:
+    """Reusable semantic index with token postings and cached compact vectors.
+
+    A lexical prefilter alone misses paraphrases, so every readable vector is scored.
+    Construction is separate from query timing and must be repeated if texts change.
+    """
+
+    def __init__(self, sense: "Sense", texts: list[str]) -> None:
+        self.sense = sense
+        self.texts = tuple(texts)
+        self.vectors: list[array | None] = []
+        self._precise: list[tuple[float, ...] | None] = []
+        self._lexical: list[tuple[dict[int, int], int]] = []
+        self.postings: dict[str, list[int]] = {}
+        self._cache: OrderedDict[tuple[str, int, float], tuple[tuple[int, float], ...]] = OrderedDict()
+        self._lock = threading.Lock()
+        for i, text in enumerate(self.texts):
+            entry = sense._vector(text)
+            self.vectors.append(array('f', entry[0]) if entry and entry[1] >= 0.5 else None)
+            self._precise.append(entry[0] if entry and entry[1] >= 0.5 else None)
+            normal = normalize(text)
+            bins = PyEngine._trigrams(normal.encode('utf-8'))
+            sparse = {i: n for i, n in enumerate(bins) if n}
+            self._lexical.append((sparse, sum(n * n for n in sparse.values())))
+            for token in set(normal.split()):
+                self.postings.setdefault(token, []).append(i)
+
+    def candidates(self, query: str) -> set[int]:
+        """Indexes sharing a normalized token, useful for optional lexical retrieval."""
+        return {index for token in set(normalize(query).split()) for index in self.postings.get(token, ())}
+
+    def nearest(self, query: str, limit: int = 3, floor: float = MEANING_MATCH) -> list[tuple[int, float]]:
+        key = (normalize(query), limit, floor)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return list(cached)
+        asked = self.sense._vector(query)
+        if asked is None or asked[1] < 0.5:
+            return []
+        vector = asked[0]
+        dot = getattr(math, 'sumprod', lambda a, b: sum(x * y for x, y in zip(a, b)))
+        indices = None
+        if len(self.vectors) > 128:
+            cands = self.candidates(query)
+            if len(cands) >= max(limit * 4, 32):
+                indices = cands
+        if indices is not None:
+            hits = [(i, dot(vector, self._precise[i])) for i in indices if self._precise[i] is not None]
+        else:
+            hits = [(i, dot(vector, v)) for i, v in enumerate(self._precise) if v is not None]
+        hits = [hit for hit in hits if hit[1] >= floor]
+        hits.sort(key=lambda hit: -hit[1])
+        result = hits[:limit]
+        with self._lock:
+            self._cache[key] = tuple(result)
+            if len(self._cache) > 128:
+                self._cache.popitem(last=False)
+        return result
+
+    def rank(self, query: str) -> list[tuple[int, float]]:
+        """Rank with the existing meaning/wording fallback contract."""
+        asked = self.sense._vector(query)
+        bins = PyEngine._trigrams(normalize(query).encode('utf-8'))
+        sparse = {i: n for i, n in enumerate(bins) if n}
+        norm = sum(n * n for n in sparse.values())
+        hits = []
+        for i, (other, other_norm) in enumerate(self._lexical):
+            dot = sum(n * other.get(k, 0) for k, n in sparse.items())
+            wording = dot / (math.sqrt(norm) * math.sqrt(other_norm)) if norm and other_norm else 0.0
+            vector = self._precise[i]
+            if asked is None or asked[1] < 0.5 or vector is None:
+                score = wording
+            else:
+                score = max(sum(x * y for x, y in zip(asked[0], vector)), 0.6 * wording)
+            hits.append((i, score))
+        return sorted(hits, key=lambda hit: -hit[1])
+
+
 class Sense:
     """Thread-safe front door to the core. One instance serves the whole app."""
 
@@ -112,6 +212,7 @@ class Sense:
         self.labels: list[str] = list(self.meta.get("classes") or [])
         self._lock = threading.Lock()
         self._vectors: OrderedDict[str, tuple[tuple[float, ...], float] | None] = OrderedDict()
+        self._nearest_cache: OrderedDict[tuple, tuple[tuple[int, float], ...]] = OrderedDict()
         wanted = (engine or os.environ.get("KIWIBRO_SENSE_ENGINE") or "auto").lower()
         self._engine: Any = None
         if wanted in ("auto", "wasm"):
@@ -179,6 +280,12 @@ class Sense:
         """The texts that mean something close to the query, in other words or the same:
         (index, cosine) at or above ``floor``, closest first. Empty when the embeddings
         cannot read the query (another language, no known word)."""
+        cache_key = (normalize(query), tuple(texts), limit, floor)
+        with self._lock:
+            cached = self._nearest_cache.get(cache_key)
+            if cached is not None:
+                self._nearest_cache.move_to_end(cache_key)
+                return list(cached)
         asked = self._vector(query)
         if asked is None or asked[1] < 0.5:
             return []
@@ -191,7 +298,12 @@ class Sense:
             if score >= floor:
                 hits.append((index, score))
         hits.sort(key=lambda item: -item[1])
-        return hits[:limit]
+        result = hits[:limit]
+        with self._lock:
+            self._nearest_cache[cache_key] = tuple(result)
+            if len(self._nearest_cache) > 8:
+                self._nearest_cache.popitem(last=False)
+        return result
 
     def rank(self, query: str, texts: list[str]) -> list[tuple[int, float]]:
         """(index, closeness) for every text, closest first."""
@@ -210,6 +322,50 @@ class Sense:
         if not scores:
             return {}
         return dict(zip(self.labels, softmax(scores)))
+
+    def probe_detail(self, text: str, temperature: float = 1.0) -> dict:
+        probs = self.probe(text)
+        label, confidence, margin, entropy = calibrate_probs(probs, temperature)
+        return {"raw_probabilities": probs, "label": label, "confidence": confidence,
+                "margin": margin, "entropy": entropy}
+
+    def head_confidence(self, tag: str, text: str, labels: list[str], temperature: float = 1.0) -> tuple[str | None, float, float, float]:
+        scores = self.head_text(tag, text)
+        if scores is None:
+            return calibrate_probs({}, temperature)
+        if len(scores) != len(labels) or len(set(labels)) != len(labels):
+            raise ValueError("labels must uniquely match head outputs")
+        return calibrate_probs(dict(zip(labels, softmax(scores))), temperature)
+
+    def semantic_stall(self, chunks: list[str], threshold: float = 0.86) -> dict:
+        """Detect adjacent paraphrases; max_sim is a bounded heuristic, not a probability."""
+        if not 0 <= threshold <= 1:
+            raise ValueError("threshold must be between 0 and 1")
+        parts = [part for chunk in chunks for part in sentences(chunk) if part.strip()]
+        streak = longest = 0
+        maximum = 0.0
+        for a, b in zip(parts, parts[1:]):
+            cosine = self.similarity(a, b)
+            # Static word-piece cosine underestimates many paraphrases. Map its
+            # positive range to a sensitivity scale; unknown text uses wording.
+            score = max(0.0, min(1.0, 0.6 + 0.4 * cosine)) if cosine is not None else self.lexical(a, b)
+            maximum = max(maximum, score)
+            streak = streak + 1 if score >= threshold else 0
+            longest = max(longest, streak)
+        return {"stalled": longest >= 2, "max_sim": maximum, "streak": longest,
+                "reason": "repeated semantic similarity" if longest >= 2 else "no sustained repetition"}
+
+    def topic_coherence(self, query: str, response: str) -> dict:
+        """Estimate topic alignment from embeddings and shared content words."""
+        stop = {"what", "when", "where", "which", "with", "that", "this", "from", "your", "about", "would", "could", "please", "explain", "tell", "have", "does", "the", "and", "for", "how", "why", "are", "you"}
+        anchors = {word for word in normalize(query).split() if len(word) > 2 and word not in stop}
+        reply = set(normalize(response).split())
+        lexical = len(anchors & reply) / len(anchors) if anchors else 0.0
+        similarity = self.similarity(query, response)
+        semantic = max(0.0, min(1.0, similarity)) if similarity is not None else 0.0
+        score = 0.65 * semantic + 0.35 * lexical
+        return {"coherent": bool(query.strip() and response.strip()) and score >= 0.3,
+                "score": score, "semantic": semantic, "lexical": lexical}
 
     def repeat(self, text: str) -> float:
         """Share of four-word runs that already appeared earlier in the text (0..1)."""

@@ -30,7 +30,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
-from . import capabilities, media
+from . import capabilities, media, readings
 from .inference import NO_THINKING, model_profile
 from .llm import LLMError
 from .mind import KIWIMIND
@@ -141,6 +141,15 @@ def pick_helper(
         pool.sort(key=lambda m: (loaded_first(m), -_context_of(m), _size_key(m)))
     else:
         pool.sort(key=lambda m: (loaded_first(m), _size_key(m)))
+    if len(pool) > 1:
+        try:
+            brain = readings.brain()
+            arms = brain.snapshot().get("arms", [])
+            if any(row.get("task_kind") == need and row.get("success", 0) + row.get("failure", 0) > 0
+                   and row.get("model_id") in {m["id"] for m in pool} for row in arms):
+                pool.sort(key=lambda m: -brain.score_helper(m["id"], need, base_score=0.5))
+        except Exception:
+            log.warning("adaptive helper ranking failed", exc_info=True)
     return pool[0]
 
 

@@ -303,6 +303,14 @@ def budget_payload(profile: ModelProfile, *, think: bool, must_act: bool) -> dic
     return {**base, "thinking_budget_tokens": budget, "reasoning_budget_message": BUDGET_MESSAGES[must_act]}
 
 
+def adaptive_budget(text: str, *, sense_reading=None, history_turns: int = 0, model_id=None) -> dict:
+    """Return the bounded, observable estimate for this turn."""
+    from . import adaptive
+    from .readings import brain
+    estimator = getattr(brain(), "estimate_complexity", adaptive.estimate_complexity)
+    return estimator(text, sense_reading=sense_reading, history_turns=history_turns)
+
+
 # --- per-turn context ---------------------------------------------------------------
 
 
@@ -577,7 +585,7 @@ _HEDGES = re.compile(
 )
 
 
-def is_looping(tail: str) -> bool:
+def is_looping(tail: str, *, semantic: bool = False) -> bool:
     """True when a reply circles: the same phrases keep coming back while it hedges.
 
     Catches deliberation loops that never repeat verbatim ("so the content is 'kiwi\\n'?
@@ -586,6 +594,14 @@ def is_looping(tail: str) -> bool:
     documentation scores ≈0 recurrence and ≤3 hedges, and templated lists have no hedges.
     Code blocks are ignored (code repeats legitimately)."""
     text = re.sub(r"```.*?```", " ", tail[-3000:], flags=re.S)
+    if semantic and len(text) >= 300:
+        try:
+            from . import sense
+            reader = sense.shared()
+            if reader and reader.semantic_stall([text], threshold=0.96)["stalled"]:
+                return True
+        except Exception:
+            pass  # a supplementary guard must not break generation
     words = re.findall(r"\w+", text.lower())
     if len(words) < 300:
         return False

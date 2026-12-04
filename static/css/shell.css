@@ -1,16 +1,17 @@
 /* ==========================================================================
    Shell: sidebar places, the home screen, wide panels and the small parts
    the Models, Notes and How-it-works panels share.
+   Botanical Studio Notebook × Precision Instrument.
    ========================================================================== */
 
 /* ---------- Sidebar places ---------------------------------------------- */
 .places {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  margin-top: 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--line);
+  gap: 2px;
+  margin-top: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
 }
 
 .place {
@@ -18,13 +19,13 @@
   align-items: center;
   gap: 10px;
   width: 100%;
-  height: 32px;
+  min-height: 38px;
   padding: 0 11px;
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--text-2);
-  font-size: 13px;
+  color: var(--ink-2);
+  font-size: 13.5px;
   font-weight: 500;
   text-align: left;
   transition: background var(--dur), color var(--dur);
@@ -32,13 +33,13 @@
 
 .place .icon {
   flex: none;
-  width: 15px;
-  height: 15px;
-  color: var(--green-soft);
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
 }
 
 .place[data-tone="tan"] .icon {
-  color: var(--tan);
+  color: var(--sense-gold);
 }
 
 .place-name {
@@ -51,14 +52,14 @@
 
 .place-count {
   flex: none;
-  color: var(--faint);
-  font-size: 11.5px;
+  color: var(--ink-3);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
 .place:hover {
-  background: rgba(255, 255, 255, 0.055);
-  color: var(--text);
+  background: var(--hover-subtle);
+  color: var(--ink);
 }
 
 .place:active {
@@ -66,7 +67,7 @@
 }
 
 .sidebar-top .conv-filter {
-  margin-top: 8px;
+  margin-top: 10px;
 }
 
 /* Footer: which model answers, and what runs it. */
@@ -74,47 +75,61 @@
   flex: 1;
   min-width: 0;
   max-width: none;
-  font-size: 11.5px;
-  color: var(--muted);
+  font-size: 12px;
+  color: var(--ink-2);
 }
 
 /* ---------- Home screen -------------------------------------------------- */
 .empty {
-  padding: 16px 0 32px;
+  padding: 20px 0 36px;
 }
 
 .hero-bird {
   position: relative;
-  width: 176px;
-  height: 176px;
+  width: 180px;
+  height: 180px;
+}
+
+.hero-bird::before {
+  content: "";
+  position: absolute;
+  inset: -34px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    color-mix(in oklch, var(--accent) 14%, transparent) 0%,
+    color-mix(in oklch, var(--sense-gold) 8%, transparent) 42%,
+    transparent 72%
+  );
+  pointer-events: none;
 }
 
 .hero-slice {
-  position: absolute;
-  inset: 0;
+  position: relative;
   width: 100%;
   height: 100%;
 }
 
 .hero-slice-flesh {
-  fill: rgba(166, 216, 92, 0.055);
-  stroke: rgba(166, 216, 92, 0.16);
-  stroke-width: 1;
+  fill: color-mix(in oklch, var(--accent) 8%, transparent);
+  stroke: color-mix(in oklch, var(--accent) 24%, transparent);
+  stroke-width: 1.1;
 }
 
 .hero-slice-seeds {
-  fill: rgba(166, 216, 92, 0.3);
+  fill: color-mix(in oklch, var(--accent) 42%, transparent);
   transform-origin: 100px 100px;
   animation: hero-turn 90s linear infinite;
 }
 
 .hero-kiwi {
   position: absolute;
-  top: 31px;
-  left: 30px;
-  width: 124px;
-  height: 116px;
+  top: 32px;
+  left: 31px;
+  width: 126px;
+  height: 118px;
   overflow: visible;
+  filter: drop-shadow(0 8px 18px color-mix(in oklch, var(--ink) 14%, transparent));
 }
 
 .hero-kiwi-body {
@@ -173,24 +188,32 @@
 }
 
 .empty-title {
-  margin-top: 14px;
-  font-size: 30px;
+  margin-top: 16px;
+  font-family: var(--font-display);
+  font-size: 36px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.12;
+  color: var(--ink);
 }
 
 .empty-sub {
-  font-size: 14px;
+  margin-top: 6px;
+  color: var(--ink-2);
+  font-size: 14.5px;
+  line-height: 1.5;
 }
 
 .hero-setup {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 38px;
+  height: 40px;
   margin-top: 20px;
-  padding: 0 16px;
+  padding: 0 18px;
   border: 0;
-  border-radius: 11px;
-  background: var(--green);
+  border-radius: 9px;
+  background: var(--accent);
   color: var(--green-ink);
   font-size: 13.5px;
   font-weight: 600;
@@ -214,69 +237,79 @@
   transform: scale(0.98);
 }
 
+/* 2×2 tactile botanical studio starter cards */
 .starters {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  width: min(560px, 100%);
-  margin-top: 28px;
-  border-top: 1px solid var(--line);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: min(600px, 100%);
+  margin-top: 26px;
   text-align: left;
 }
 
 .starter {
   display: grid;
-  grid-template-columns: 18px 1fr;
-  column-gap: 11px;
-  row-gap: 1px;
-  align-items: center;
-  padding: 12px 12px 12px 10px;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  background: transparent;
-  color: var(--text);
+  grid-template-columns: 28px minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 3px;
+  align-items: start;
+  padding: 15px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  color: var(--ink);
   text-align: left;
-  transition: background var(--dur);
-}
-
-.starter:nth-child(odd) {
-  border-right: 1px solid var(--line);
+  transition: transform 0.18s var(--ease-out), border-color var(--dur), box-shadow var(--dur), background var(--dur);
 }
 
 .starter .icon {
   grid-row: 1 / span 2;
-  width: 17px;
-  height: 17px;
-  color: var(--green);
-  transition: transform 0.2s var(--ease-out);
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  padding: 5px;
+  box-sizing: content-box;
+  border-radius: 7px;
+  background: var(--green-dim);
+  color: var(--accent);
+  transition: transform 0.2s var(--ease-out), background var(--dur);
 }
 
 .starter[data-tone="tan"] .icon {
-  color: var(--tan);
+  background: var(--tan-dim);
+  color: var(--sense-gold);
 }
 
 .starter-name {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
+  color: var(--ink);
+  line-height: 1.3;
 }
 
 .starter-ask {
   overflow: hidden;
-  color: var(--muted);
+  color: var(--ink-2);
   font-size: 12.5px;
+  line-height: 1.4;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 
 .starter:hover {
-  background: rgba(255, 255, 255, 0.04);
+  transform: translateY(-2px);
+  border-color: var(--line-2);
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
 }
 
 .starter:hover .icon {
-  transform: translateX(2px);
+  transform: translateX(1px);
 }
 
-.starter:hover .starter-ask {
-  color: var(--text-2);
+.starter:active {
+  transform: translateY(0);
 }
 
 /* ---------- Wide panels --------------------------------------------------- */
@@ -288,7 +321,7 @@
   max-height: none;
   margin: auto;
   border: 1px solid var(--line-2);
-  border-radius: 18px;
+  border-radius: 16px;
   box-shadow: var(--shadow-pop);
 }
 
@@ -352,13 +385,13 @@
   align-items: baseline;
   gap: 10px;
   margin-bottom: 10px;
-  color: var(--text);
-  font-size: 13.5px;
+  color: var(--ink);
+  font-size: 14px;
   font-weight: 600;
 }
 
 .panel-title small {
-  color: var(--faint);
+  color: var(--ink-3);
   font-size: 12px;
   font-weight: 400;
 }
@@ -368,19 +401,19 @@
   height: 6px;
   overflow: hidden;
   border-radius: 3px;
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--bar-track);
 }
 
 .bar > span {
   position: absolute;
   inset: 0 auto 0 0;
   border-radius: 3px;
-  background: var(--green);
+  background: var(--accent);
   transition: width 0.3s var(--ease-out);
 }
 
 .bar[data-tone="tan"] > span {
-  background: var(--tan);
+  background: var(--sense-gold);
 }
 
 .bar[data-tone="warn"] > span {
@@ -389,7 +422,7 @@
 
 .panel-empty {
   padding: 28px 12px;
-  color: var(--muted);
+  color: var(--ink-3);
   font-size: 13px;
   text-align: center;
 }
@@ -399,7 +432,7 @@
   align-items: flex-start;
   gap: 9px;
   padding: 10px 12px;
-  border: 1px solid rgba(233, 84, 32, 0.3);
+  border: 1px solid color-mix(in oklch, var(--orange) 34%, transparent);
   border-radius: 10px;
   background: var(--orange-dim);
   color: var(--orange-soft);
@@ -414,13 +447,13 @@
 }
 
 .btn-danger {
-  border-color: rgba(239, 107, 97, 0.35);
+  border-color: color-mix(in oklch, var(--red) 38%, transparent);
   background: transparent;
   color: var(--red);
 }
 
 .btn-danger:hover {
-  background: rgba(239, 107, 97, 0.12);
+  background: var(--orange-dim);
 }
 
 .btn .icon {
@@ -443,8 +476,8 @@
 /* ---------- Phone --------------------------------------------------------- */
 @media (max-width: 560px) {
   .hero-bird {
-    width: 140px;
-    height: 140px;
+    width: 142px;
+    height: 142px;
   }
 
   .hero-kiwi {
@@ -455,15 +488,18 @@
   }
 
   .empty-title {
-    font-size: 26px;
+    font-size: 28px;
   }
 
   .starters {
     grid-template-columns: 1fr;
+    gap: 8px;
+    margin-top: 20px;
   }
 
-  .starter:nth-child(odd) {
-    border-right: 0;
+  .starter {
+    min-height: 54px;
+    padding: 13px 14px;
   }
 }
 

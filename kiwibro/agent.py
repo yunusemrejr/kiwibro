@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 
 from . import (
     adapters, autofacts, checkpoints, components, compute, config, connectivity, delegate, directives, guard, guidance, inference, grounding, knowledge, ledger, library, lookfirst, pagecheck, pageloop, plan, prompts, reactions, readings, recall, research, safety,
-    sessions, shape, specialists, steer, syntaxcheck, terms, textfacts, toolcall, tools, weather, workspaces, safemode,
+    preview, sessions, shape, specialists, steer, syntaxcheck, terms, textfacts, toolcall, tools, weather, workspaces, safemode,
 )
 from .context import (
     COMPACT_TRIGGER, ContextEngine, PreparedContext, build_llm_messages, combine_system_prompt, compute_budget,
@@ -365,6 +365,7 @@ class Turn:
     reply_text: str = ""  # everything the model said this turn (the plan checks answers against it)
     truncated_calls: bool = False  # this round's tool calls were cut off by max_tokens
     truncated_writes: int = 0  # all write or exec calls refused for incomplete arguments
+    visual_brief: pageloop.Brief | None = None  # the user's earlier request when revising a page
     text_calls: bool = False  # this round's tool calls were read out of the reply's text
     finished_files: list[str] = field(default_factory=list)  # files of a finished kit written this turn
     kit_called_for: bool = False  # the message asks for something a ready kit makes (components.suggest)
@@ -386,6 +387,8 @@ class Turn:
     learned: tuple[str, ...] = ()  # facts about the user saved from this message, before the reply
     questions: list[str] = field(default_factory=list)  # the separate questions of a message that only asks
     worked: tuple[tuple[str, str], ...] = ()  # sums the message asks for, worked out exactly before the reply
+    sense_trace: dict[str, Any] = field(default_factory=dict)
+    semantic_stalled: bool = False
     reading: Any = None  # what the Kiwi Sense helpers make of the message (readings.TurnReading)
     before: str = ""  # the exchange before this message (for follow-ups and topic shifts)
     steered: list[str] = field(default_factory=list)  # kinds of correction made this turn
@@ -681,6 +684,15 @@ class AgentManager:
         turn.safety["user_message"] = turn.message  # lets safety tell user-asked folder switches apart
         self._raise_if_aborted(turn)
 
+        if not turn.attachments and preview.show_request(turn.message) is not None:
+            shown = preview.requested_reply(
+                turn.message, self._workspace(turn.conversation_id), self._messages_before(turn, limit=64),
+            )
+            if shown is not None:
+                self._say_alone(turn, conversation, settings, conversation["model"] or KIWIMIND,
+                                shown.text, {"shown_files": shown.files}, kind="preview")
+                return
+
         try:
             model = self.llm.resolve_model(turn.requested_model)
         except LLMError as exc:
@@ -699,6 +711,7 @@ class AgentManager:
             return
         turn.reading = self._read_message(turn, settings)
         turn.reaction = self._read_reaction(turn, settings)
+        turn.visual_brief = self._visual_brief(turn)
         if turn.reaction is not None and not turn.reaction.asks:
             # The answer the user turned down is cut out of the history before it is built, and when a helper
             # model is chosen, it writes the new one: Kiwi Mind wrote the answer that was turned down.
@@ -739,6 +752,7 @@ class AgentManager:
         else:
             self._emit_meta(turn, conversation, settings, model=model, prepared=prepared)
             self._emit_context(turn, prepared)
+        turn.emit("sense", {"type": "sense", "trace": dict(turn.sense_trace)})
         if turn.plan is not None:  # after meta, which is always the first event
             turn.emit("plan", {"steps": turn.plan.statuses()})
         if any(captured.values()):
@@ -808,7 +822,11 @@ class AgentManager:
             # Left to choose, it sometimes answered a "make a 3D scene" message with code pasted into the chat.
             result = self._stream_with_recovery(
                 turn, model, prepared, tool_list, round_index, text_mode=text_mode, nudge=review or None,
-                open_call=round_index == 0 and turn.kit_called_for and tool_list is not None,
+                open_call=tool_list is not None and (
+                    (round_index == 0 and turn.kit_called_for)
+                    or (turn.plan is not None and any(step.kind == "write" for step in turn.plan.remaining())
+                        and (plan.html_artifact_request(turn.message) or self._editing_visual(turn)))
+                ),
             )
             if not turn.nudged and toolcall.is_empty_reply(result.content, result.tool_calls):
                 # Small models sometimes stop with an empty reply (most often after tool
@@ -849,6 +867,7 @@ class AgentManager:
                     tool_calls=result.tool_calls or None,
                     model=turn.model,
                     tokens=(result.usage or {}).get("completion_tokens"),
+                    meta={"sense": dict(turn.sense_trace)} if turn.sense_trace else None,
                 )
                 turn.last_message_id = assistant_message["id"]
                 if result.tool_calls and result.content.strip():
@@ -964,6 +983,22 @@ class AgentManager:
             late = self._drain_steering(turn, last=True)
         self._maybe_title(turn)
         self._insert_usage(turn, model)
+        if turn.sense_trace:
+            turn.sense_trace["elapsed_ms"] = (time.monotonic() - turn.started_at) * 1000
+            turn.sense_trace["route"] = turn.model
+            if turn.last_message_id:
+                saved = self.db.get_message(turn.last_message_id)
+                if saved and saved.get("role") == "assistant":
+                    self.db.update_message(turn.last_message_id, meta={**(saved.get("meta") or {}), "sense": dict(turn.sense_trace)})
+            turn.emit("sense", {"type": "sense", "trace": dict(turn.sense_trace)})
+            try:
+                clean_turn = bool(turn.last_message_id and not turn.repairs_failed and not turn.semantic_stalled and not turn.steered)
+                readings.brain().record_outcome(turn.model or model, turn.sense_trace.get("intent") or "general",
+                    ok=True if clean_turn else None,
+                    steer_failed=bool(turn.repairs_failed), semantic_stalled=turn.semantic_stalled,
+                    tool_rescued=bool(turn.text_calls), latency_ms=turn.sense_trace["elapsed_ms"])
+            except Exception:
+                log.warning("adaptive outcome recording failed", exc_info=True)
         self._start_memory_extraction(turn.conversation_id, model)
         safemode.commit_turn(self.db, turn)  # recorded before "done", so a review right after sees the step
         turn.emit(
@@ -985,18 +1020,27 @@ class AgentManager:
 
     # --- looking at the pages a turn made ----------------------------------------------------
 
-    def _look_options(self, turn: Turn, kit: str = "") -> pagecheck.Options:
+    def _look_options(self, turn: Turn, kit: str = "", path: str = "") -> pagecheck.Options:
         """What this request expects of a page: the kit's own checks, what the message names, and in goal mode
         the phone look and the goal itself."""
         try:
             made = components.default_library().get(kit) if kit else None
         except components.ComponentError:
             made = None
+        brief = turn.visual_brief
+        if brief is not None and brief.path and path and Path(path) != Path(brief.path):
+            brief = None
+        moves = brief.requires_motion(turn.message) if brief else pagecheck.wants_motion(turn.message)
+        goal = turn.goal
+        if brief and (goal or brief.goal):
+            goal = f"Original request: {brief.request[:500]}\nRevision: {turn.message[:300]}"
         return pagecheck.Options(
-            moves=bool(made and made.name != "web/scene-3d" and made.moves) or pagecheck.wants_motion(turn.message),
-            phone=bool(turn.goal) or pagecheck.wants_phone(turn.message),
+            moves=moves or bool(made and made.name != "web/scene-3d" and made.moves),
+            phone=bool(turn.goal) or pagecheck.wants_phone(turn.message) or bool(
+                brief and (brief.goal or pagecheck.wants_phone(brief.request))
+            ),
             not_text=made.not_text if made else (),
-            goal=turn.goal,
+            goal=goal,
         )
 
     @staticmethod
@@ -1017,20 +1061,21 @@ class AgentManager:
         turn.inference["said_by_kiwibro"] = kind
 
     def _say_alone(self, turn: Turn, conversation: dict[str, Any], settings: dict[str, Any], model: str,
-                   text: str, meta: dict[str, Any]) -> None:
+                   text: str, meta: dict[str, Any], *, kind: str = "goal") -> None:
         """A whole turn answered by code: no model is asked."""
         self._emit_meta(turn, conversation, settings, model=model)
         reply = self.db.add_message(turn.conversation_id, "assistant", text, model=model,
                                     meta={"checked_by_kiwibro": True, **meta})
         turn.last_message_id = reply["id"]
         turn.reply_text = text
-        turn.inference["said_by_kiwibro"] = "goal"
+        turn.inference["said_by_kiwibro"] = kind
         turn.emit("delta", {"text": text})
         turn.emit("done", {
             "message_id": reply["id"], "aborted": False, "model": model, "usage": self._usage_payload(turn),
             "stats": {"tool_calls": 0, "tool_rounds": 0,
                       "duration_ms": int((time.monotonic() - turn.started_at) * 1000)},
             "inference": turn.inference,
+            **({"shown_files": meta["shown_files"]} if "shown_files" in meta else {}),
         })
 
     @staticmethod
@@ -1091,7 +1136,7 @@ class AgentManager:
         context = ToolContext(
             workspace=page.workspace, memory=self.memory, search=self.search, conversation_id=turn.conversation_id,
             llm=self.llm, current_model=turn.model, notes=self.notes, settings=self._settings(),
-            look=self._look_options(turn, page.kit),
+            look=self._look_options(turn, page.kit, page.path),
         )
         started = time.monotonic()
         result = tools.execute_tool("look_at_page", args, context)  # nothing is stored before it has run
@@ -1118,7 +1163,7 @@ class AgentManager:
         look = (result.meta or {}).get("look") or {}
         found = list(look.get("findings") or [])
         before = list(page.findings) if page.looks else None
-        self._note_look(turn, page, look if result.ok else {})
+        self._note_look(turn, page, look if result.ok else {"could_not": True})
         if found and page.kit:  # a kit page is made again by the kit, with other values
             folder = page.workspace.public(page.folder)
             fix = prompts.LOOK_KIT_FIX.format(kit=page.kit, folder=folder or ".", file=page.path,
@@ -1164,6 +1209,7 @@ class AgentManager:
         turn.pages.looks += 1
         page.findings = list(look.get("findings") or [])
         page.confirmed = list(look.get("confirmed") or [])
+        page.inconclusive = bool(look.get("could_not"))
 
     def _stop_looking(self, turn: Turn, model: str, page: pageloop.Page, content: str,
                       message: dict[str, Any] | None) -> None:
@@ -1214,11 +1260,16 @@ class AgentManager:
         if not turn.goal or turn.abort.is_set():
             return
         passed, failing, unlooked = [], [], []  # (what the check showed, whether an earlier line said it)
+        inconclusive = 0
         for page in turn.pages.pages.values():
             if page.looks == 0 or page.dirty:
                 unlooked.append(page.path)
             elif page.findings:
                 failing.append((f"{page.path}: " + "; ".join(item["short"] for item in page.findings), page.said))
+            elif page.inconclusive:
+                inconclusive += 1
+                if not page.said:
+                    unlooked.append(page.path)
             else:
                 passed.append((f"{page.path}: " + (pagecheck.join_words(page.confirmed) if page.confirmed
                                                     else "no problems were found"), page.said))
@@ -1236,8 +1287,12 @@ class AgentManager:
             parts.append(prompts.GOAL_UNLOOKED.format(files=", ".join(unlooked)))
         if any(not said for _, said in failing):
             parts.append(prompts.GOAL_FAILING.format(problems=" ".join(item for item, said in failing if not said)))
-        if not parts and (passed or failing):
+        if not parts and (passed or failing or inconclusive):
             return  # every page was reported by an earlier line of this turn
+        if not parts and turn.plan is not None and any(
+            step.kind == "write" for step, _reason in turn.plan.unmet(turn.reply_text)
+        ):
+            return  # the plan already reports the missing artifact
         self._say(turn, model, " ".join(parts) or prompts.GOAL_UNCHECKED, {"checked_by_kiwibro": True, "goal": True}, "goal")
 
     def _english_only(self, turn: Turn, conversation: dict[str, Any], settings: dict[str, Any], model: str) -> bool:
@@ -1283,6 +1338,8 @@ class AgentManager:
         except Exception:  # a convenience; never break a turn
             log.warning("turn %s: could not read the exchange before", turn.conversation_id, exc_info=True)
         found = readings.read(turn.message, before)
+        if turn.model:
+            found.threshold = readings.brain().calibrated_threshold(turn.model, "steer_failed", readings.NEW_TOPIC_SURE)
         turn.before = before
         summary = found.summary()
         if summary:
@@ -1345,12 +1402,29 @@ class AgentManager:
 
     def _scene_first(self, turn: Turn, model: str) -> str:
         """Build a scene when the request fits the component's complete command syntax."""
-        if (turn.facts is None or "component" not in turn.facts.tools
-                or turn.reaction is not None or turn.attachments):
+        if turn.facts is None or "component" not in turn.facts.tools or turn.attachments:
             return ""
-        values = components.scene_request(turn.message)
+        request = turn.message
+        if turn.visual_brief and not turn.visual_brief.path and re.fullmatch(
+            r"\s*(?:please\s+)?(?:redesign\s+it|rebuild\s+it|redo\s+it|try\s+again)\s*[.!?]*", request, re.I,
+        ):
+            request = turn.visual_brief.request
+        elif turn.reaction is not None:
+            return ""
+        values = components.scene_request(request)
         if values is None or not values.get("filename"):
             return ""
+        if components.requested_scene_filename(request) is None:
+            filename = Path(values["filename"])
+            folder = self._workspace(turn.conversation_id).root
+            for number in range(1, 51):
+                candidate = filename.name if number == 1 else f"{filename.stem}-{number}{filename.suffix}"
+                target = folder / candidate
+                if not (target.exists() or target.is_symlink()):
+                    values["filename"] = candidate
+                    break
+            else:
+                return ""
         self._call_first(turn, "component", {"action": "use", "name": "web/scene-3d", "values": values})
         if "component" in turn.tools_ok:
             turn.kit_called_for = False  # any remaining work starts from the file on disk
@@ -2193,13 +2267,52 @@ class AgentManager:
         if not settings.get("agent_enabled", True):
             return None
         try:
-            built = plan.build(turn.message, self._workspace(turn.conversation_id).root)
+            root = self._workspace(turn.conversation_id).root
+            if self._editing_visual(turn):
+                brief = turn.visual_brief
+                assert brief is not None
+                built = (plan.artifact_revision(turn.message, root, brief.path) if brief.path
+                         else plan.build(brief.request, root))
+            else:
+                built = plan.build(turn.message, root)
         except Exception:  # the plan is guidance; it must never break a turn
             log.warning("plan failed", exc_info=True)
             return None
         if built is not None:
             log.info("turn %s plan: %s", turn.conversation_id, [(s.kind, s.short) for s in built.steps])
         return built
+
+    def _messages_before(self, turn: Turn, *, limit: int) -> list[dict[str, Any]]:
+        return [msg for msg in self.db.recent_messages(turn.conversation_id, limit=limit)
+                if msg.get("id") != turn.user_message_id]
+
+    @staticmethod
+    def _editing_visual(turn: Turn) -> bool:
+        return turn.visual_brief is not None and plan.artifact_edit_request(turn.message)
+
+    def _visual_brief(self, turn: Turn) -> pageloop.Brief | None:
+        """Retain the original request across adjacent revisions and presentation requests."""
+        if not (plan.artifact_edit_request(turn.message) or pageloop.visual_feedback(turn.message)):
+            return None
+        messages = self._messages_before(turn, limit=64)
+        workspace = self._workspace(turn.conversation_id)
+        end = len(messages)
+        path = None
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if message.get("role") != "user":
+                continue
+            request = str(message.get("content") or "")
+            origin = plan.html_artifact_request(request)
+            if not (origin or plan.artifact_edit_request(request) or pageloop.visual_feedback(request)
+                    or preview.show_request(request) is not None):
+                break
+            if path is None:
+                path = preview.previous_artifact(workspace, messages[index:end], suffixes=pagecheck.HTML_SUFFIXES)
+            if origin:
+                return pageloop.Brief(request, path or "", bool((message.get("meta") or {}).get("goal")))
+            end = index
+        return None
 
     def _close_plan(self, turn: Turn, model: str) -> None:
         """An honest closing line when the model stopped with steps still open."""
@@ -2351,6 +2464,10 @@ class AgentManager:
         must_act = round_index > 0 or (turn.plan is not None and bool(turn.plan.remaining()))
         if budgets:
             extra = inference.budget_payload(profile, think=think, must_act=must_act)
+            if think and turn.sense_trace:  # the standard floor stands; only a hard turn scales up
+                estimated = int(turn.sense_trace.get("budget") or 0)
+                if float(turn.sense_trace.get("complexity") or 0.0) >= 0.65:
+                    extra["thinking_budget_tokens"] = max(extra["thinking_budget_tokens"], estimated)
         else:
             extra = inference.reasoning_payload(profile, think=think)
         prompt_extra = {k: v for k, v in extra.items() if k not in inference.BUDGET_KEYS}  # what renders
@@ -2613,7 +2730,13 @@ class AgentManager:
             raise inference.DegenerateOutput(said=inference.said_again_at(turn.stream_tail) is not None)
         if turn.loop_checked >= 250:  # the phrase-recurrence check is costlier: run it in steps
             turn.loop_checked = 0
-            if inference.is_looping(turn.stream_tail):
+            lexical_loop = inference.is_looping(turn.stream_tail)
+            semantic_loop = not lexical_loop and inference.is_looping(turn.stream_tail, semantic=True)
+            if lexical_loop or semantic_loop:
+                turn.semantic_stalled = turn.semantic_stalled or semantic_loop
+                if turn.sense_trace:
+                    turn.sense_trace["guard"] = "stalled"
+                    turn.emit("sense", {"type": "sense", "trace": dict(turn.sense_trace)})
                 raise inference.DegenerateOutput(circling=True)
 
     def _reasoning_callback(self, turn: Turn) -> Callable[[str], None]:
@@ -2811,13 +2934,31 @@ class AgentManager:
         reading = turn.reading or readings.TurnReading()
         # "and in Rust?" finds what the question before it was about
         lookup = f"{turn.before[:300]} {turn.message}" if readings.continues(reading) and turn.before else turn.message
-        memory_block, turn.recalled = self.memory.build_block(
-            lookup,
-            enabled=bool(settings.get("memory_enabled", True)),
-            # Budget-scaled cap: a fixed 800-token block would starve the
-            # working window on small-context models.
-            max_tokens=self.context.memory_cap_for(turn.model) if turn.model else 800,
-        )
+        memory_trace = {"lexical_hits": 0, "dense_hits": 0, "selected": 0, "mmr_pruned": 0}
+        if settings.get("memory_enabled", True) and isinstance(self.memory, MemoryEngine) and "build_block" not in vars(self.memory):
+            turn.recalled, memory_trace = self.memory.retrieve_with_trace(lookup)
+            cap = self.context.memory_cap_for(turn.model) if turn.model else 800
+            overhead = estimate_tokens(prompts.MEMORY_BLOCK.format(bullets=""))
+            bullets = self.memory.render_block(turn.recalled, max_tokens=max(30, cap - overhead))
+            memory_block = prompts.MEMORY_BLOCK.format(bullets=bullets) if bullets else ""
+            if not bullets:
+                turn.recalled = []
+        else:
+            memory_block, turn.recalled = self.memory.build_block(
+                lookup, enabled=bool(settings.get("memory_enabled", True)),
+                max_tokens=self.context.memory_cap_for(turn.model) if turn.model else 800)
+        detail = reading.telemetry()
+        estimate = inference.adaptive_budget(turn.message, sense_reading=reading.reading,
+                                             history_turns=len(self._messages_before(turn, limit=40)) // 2,
+                                             model_id=turn.model)
+        lang = readings.language(turn.message)
+        turn.sense_trace = {"intent": detail.get("intent"), "confidence": detail.get("confidence", 0.0),
+                            "entropy": detail.get("entropy", 0.0), "language": getattr(lang, "code", "en"),
+                            "shift": readings.new_topic(reading), "complexity": estimate["score"],
+                            "budget": estimate["budget"], "memories": {k: memory_trace.get(k, 0) for k in
+                                ("lexical_hits", "dense_hits", "selected", "mmr_pruned")},
+                            "route": turn.model, "guard": "clean",
+                            "elapsed_ms": (time.monotonic() - turn.started_at) * 1000}
         plan_note = turn.plan.note() if turn.plan is not None else ""
         steps = turn.plan.steps if turn.plan is not None else []
         guidance_note = guidance.note(guidance.select(
@@ -2859,6 +3000,7 @@ class AgentManager:
             clock, worked, memory_block, self._notes_block(turn), self._earlier_chats_note(turn), session_so_far,
             safemode.context_line(self.db, turn.conversation_id),
             _directives_note(self.db, turn.conversation_id), plan_note, several, readings.note(reading),
+            turn.visual_brief.note() if turn.visual_brief else "",
             guidance_note, ready_part, earlier_part, specialist_part, knowledge_part, learned,
             turn.reaction.note() if turn.reaction is not None else "",
             prompts.TAKING_OVER if turn.lead else "",
@@ -3013,6 +3155,11 @@ class AgentManager:
         if verdict.kind not in turn.steered:
             turn.steered.append(verdict.kind)
         turn.inference["steered"] = list(turn.steered)
+        if verdict.kind == steer.LOOP:
+            turn.semantic_stalled = True
+        if turn.sense_trace:
+            turn.sense_trace["guard"] = "stalled" if verdict.kind == steer.LOOP else "steered"
+            turn.emit("sense", {"type": "sense", "trace": dict(turn.sense_trace)})
         if trait:  # not yet the model's habit while an adapter may be the cause
             self._note_trait(model, verdict.kind)
 
@@ -3325,7 +3472,7 @@ class AgentManager:
                 must_mention=turn.must_mention,
                 deep=turn.own_search,
                 settings=self._settings(),
-                look=self._look_options(turn, turn.finished_kit) if name == "look_at_page" else None,
+                look=self._look_options(turn, turn.finished_kit, args.get("path") or "") if name == "look_at_page" else None,
                 replace=self._replaceable(turn, name, args, item["workspace"] or self._workspace(turn.conversation_id)),
             )
             if tools.TOOL_SPECS[name].risk == "write":  # every file change stays undoable
@@ -3405,7 +3552,8 @@ class AgentManager:
                         if result.ok:
                             turn.tools_ok.append(item["name"])
                         args = item["args"] if result is not cancelled else None
-                        self._record_tool_result(turn, item["id"], item["name"], result, duration, args)
+                        self._record_tool_result(turn, item["id"], item["name"], result, duration, args,
+                                                 workspace=item.get("workspace"))
                     elif isinstance(call, dict) and call.get("id"):
                         function = call.get("function")
                         name = str(function.get("name") or "") if isinstance(function, dict) else ""
@@ -3447,7 +3595,8 @@ class AgentManager:
                 page = turn.pages.pages.get(looked.get("page") or "")
                 if page is not None:
                     self._note_look(turn, page, looked)
-            if result.ok and (item["name"] in plan.WRITE_TOOLS or item["name"] == "component"):
+            if (result.ok and (result.meta or {}).get("changed") is not False
+                    and (item["name"] in plan.WRITE_TOOLS or item["name"] == "component")):
                 self._note_changed(turn, item)
                 if item["name"] in plan.WRITE_TOOLS and item["name"] != "convert_document":
                     result = self._check_written(turn, item, result)
@@ -3473,7 +3622,8 @@ class AgentManager:
         for position, (item, result, duration) in enumerate(finished):
             if progress and position == len(finished) - 1:
                 result = replace(result, content=f"{result.content}\n{progress}")
-            self._record_tool_result(turn, item["id"], item["name"], result, duration, item.get("args"))
+            self._record_tool_result(turn, item["id"], item["name"], result, duration, item.get("args"),
+                                     workspace=item.get("workspace"))
         return [result for _, result, _ in finished]
 
     def _advance_plan(self, turn: Turn, finished: list[tuple[dict[str, Any], ToolResult, int]]) -> str:
@@ -3483,9 +3633,10 @@ class AgentManager:
         advanced = False
         for item, result, _duration in finished:
             ok = result.ok and (result.meta or {}).get("count") != 0  # a search that found nothing
-            ok = ok and not (result.meta or {}).get("syntax_error")  # a file that does not parse is not written yet
+            ok = ok and not (result.meta or {}).get("syntax_error")
+            ok = ok and (result.meta or {}).get("changed") is not False
             written = None
-            if ok and item["name"] in plan.WRITE_TOOLS:
+            if result.ok and item["name"] in plan.WRITE_TOOLS and (result.meta or {}).get("changed") is not False:
                 written = plan.written_path(item["name"], item["args"], item["workspace"] or self._workspace(turn.conversation_id))
             if ok and item["name"] == "component" and item["args"].get("action") == "use":
                 args = item["args"]
@@ -3565,8 +3716,10 @@ class AgentManager:
                 kit = components.default_library().get(str(rescued.args.get("name") or ""))
             except components.ComponentError:
                 kit = None
+            brief = turn.visual_brief
+            request = brief.request if brief is not None and not brief.path and self._editing_visual(turn) else turn.message
             if (kit is not None and kit.kind == components.KIT and kit.finished
-                    and not components.called_for(kit, turn.message)):
+                    and not components.called_for(kit, request)):
                 return refuse(prompts.KIT_DOES_NOT_FIT.format(name=kit.name, makes=kit.summary),
                               "This kit does not make what was asked")
         spec = tools.TOOL_SPECS.get(name)
@@ -3727,15 +3880,18 @@ class AgentManager:
 
     def _record_tool_result(
         self, turn: Turn, call_id: str, name: str, result: ToolResult, duration_ms: int,
-        arguments: dict[str, Any] | None = None,
+        arguments: dict[str, Any] | None = None, *, workspace: Workspace | None = None,
     ) -> None:
+        meta = result.meta or {}
+        artifacts = (preview.written_artifacts(workspace, name, arguments or {}, result.content or "")
+                     if workspace is not None and result.ok and meta.get("changed") is not False else {})
         stored = self.db.add_message(
             turn.conversation_id,
             "tool",
             tools.shape_content(result.content or "", 8000),
             tool_call_id=call_id,
             tool_name=name,
-            meta={"ok": result.ok, "duration_ms": duration_ms,
+            meta={"ok": result.ok, "duration_ms": duration_ms, **artifacts,
                   **({"note_id": result.meta["note_id"]} if name == "note" and result.meta and result.meta.get("note_id") else {})},
         )
         _keep(ledger.record_tool, self.db, turn.conversation_id, int((stored or {}).get("seq") or 0), name,

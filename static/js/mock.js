@@ -135,7 +135,6 @@ const DEFAULT_PERMISSIONS = {
   component: "ask",
 };
 
-// The llama.cpp build the local engine would pick, and a server it already started.
 const DIRECT_RUNTIME = {
   path: "/usr/local/bin/llama-server",
   label: "llama.cpp · Vulkan",
@@ -147,7 +146,7 @@ const SEED_MEMORIES = [
   {
     id: "mem_mock_1",
     kind: "preference",
-    content: "Prefers dark, low-noise interfaces with generous spacing.",
+    content: "Prefers calm, high-contrast studio interfaces with generous spacing.",
     pinned: true,
     confidence: 1,
     created_at: isoAgo(12 * 24 * HOUR),
@@ -251,6 +250,7 @@ const WORKSPACE_FILES = [
   { path: "kiwi-notes.md", type: "file", size: 312, modified: isoAgo(40 * MINUTE) },
   { path: "src", type: "dir", size: 0, modified: isoAgo(2 * 24 * HOUR) },
   { path: "src/clean_csv.py", type: "file", size: 942, modified: isoAgo(27 * HOUR) },
+  { path: "src/hybrid_rrf.py", type: "file", size: 2180, modified: isoAgo(14 * MINUTE) },
   { path: "budgets", type: "dir", size: 0, modified: isoAgo(5 * 24 * HOUR) },
   { path: "budgets/2026.csv", type: "file", size: 12480, modified: isoAgo(5 * 24 * HOUR) },
   { path: "ideas", type: "dir", size: 0, modified: isoAgo(6 * 24 * HOUR) },
@@ -283,12 +283,12 @@ export class MockBackend {
     this.offline = params.get("offline") === "1";
     this.models = this.offline ? [] : clone(MODELS);
     this.currentModel = this.offline ? null : "qwen3.8-2b";
-    this.mindParam = params.get("mind") || "usable"; // Kiwi Mind state shown on the page
-    this.mindDl = null; // a simulated download: { state, base, startedAt }
-    this.mindFinished = false; // the simulated download has completed
+    this.mindParam = params.get("mind") || "usable";
+    this.mindDl = null;
+    this.mindFinished = false;
     this.settings = {
       model: "qwen3.8-2b",
-      server_url: "", // empty: local mode; an address switches to a llama.cpp-compatible server
+      server_url: "",
       agent_enabled: true,
       memory_enabled: true,
       sense_enabled: true,
@@ -346,6 +346,92 @@ export class MockBackend {
       messages,
     });
 
+    // Multi-turn active showcase conversation with rich Kiwi Sense ML traces
+    const conversationSense = make("c_mock_sense", "Hybrid RRF memory tuning", "qwen3.8-2b", 2 * MINUTE);
+    conversationSense.pinned = true;
+    this._seedMessage(conversationSense, {
+      role: "user",
+      content: "Check src/hybrid_rrf.py and suggest a clean way to combine BM25 + dense cosine scores with MMR diversity.",
+      ago: 18 * MINUTE,
+    });
+    this._seedMessage(conversationSense, {
+      role: "assistant",
+      ago: 17 * MINUTE,
+      reasoning: "Inspect src/hybrid_rrf.py first so the recommendation matches the actual signature and keeps it dependency-free.",
+      content: "",
+      tool_calls: [
+        {
+          id: "call_seed_rrf_1",
+          type: "function",
+          function: {
+            name: "read_file",
+            arguments: JSON.stringify({ path: "src/hybrid_rrf.py" }),
+          },
+        },
+      ],
+    });
+    this._seedMessage(conversationSense, {
+      role: "tool",
+      content: "def rank_memories(query, items, k=60):\n    # BM25 + static 64-d embedding cosine\n    ...",
+      tool_call_id: "call_seed_rrf_1",
+      tool_name: "read_file",
+      ago: 17 * MINUTE,
+      meta: { ok: true, duration_ms: 18 },
+    });
+    this._seedMessage(conversationSense, {
+      role: "assistant",
+      ago: 16 * MINUTE,
+      content:
+        "Here's a dependency-free **Reciprocal Rank Fusion (RRF) + Maximal Marginal Relevance (MMR)** pass that fits directly into `src/hybrid_rrf.py`:\n\n```python\ndef fuse_rrf_mmr(bm25_ranks, dense_ranks, vectors, *, k=60, lam=0.72, top_n=5):\n    scores = {}\n    for rank, doc_id in enumerate(bm25_ranks, 1):\n        scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank)\n    for rank, doc_id in enumerate(dense_ranks, 1):\n        scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank)\n\n    pool = sorted(scores, key=scores.get, reverse=True)\n    chosen = []\n    while pool and len(chosen) < top_n:\n        best = max(\n            pool,\n            key=lambda d: lam * scores[d] - (1.0 - lam) * max(\n                (cosine(vectors[d], vectors[c]) for c in chosen), default=0.0\n            ),\n        )\n        chosen.append(best)\n        pool.remove(best)\n    return chosen\n```\n\n- **Scale-invariant**: RRF merges lexical BM25 and 64-d int8 embeddings without fragile score calibration.\n- **Low redundancy**: `lam=0.72` keeps the strongest hits while pruning near-duplicate memories.",
+      meta: {
+        sense: {
+          intent: "code",
+          confidence: 0.96,
+          language: "en",
+          complexity: "high",
+          budget_tokens: 1840,
+          retrieval: "Hybrid RRF+MMR",
+          latency_ms: 1.4,
+          verdict: "Verified",
+          memories_used: 3,
+          memories: [
+            { content: "Building Kiwibro, a local-first AI agent for Linux.", score: 0.92 },
+            { content: "Wants Python examples to stay dependency-free where possible.", score: 0.89 },
+            { content: "Prefers short answers with bullet points and code examples.", score: 0.81 },
+          ],
+        },
+      },
+    });
+    this._seedMessage(conversationSense, {
+      role: "user",
+      content: "What lambda works best when we have 10+ memories in a small 8 GB model context?",
+      ago: 3 * MINUTE,
+    });
+    this._seedMessage(conversationSense, {
+      role: "assistant",
+      ago: 2 * MINUTE,
+      reasoning: "With an 8 GB model and tight context budget, keeping top_n=4 and lambda around 0.65–0.70 prevents repeating similar facts.",
+      content:
+        "For compact 8 GB local models, **`lam = 0.68`** with **`top_n = 4`** hits the sweet spot:\n\n- **0.75+** favors pure relevance — fine when memories are distinct, but can return two overlapping notes.\n- **0.65–0.70** trades a tiny bit of top-rank score for broader coverage across project, preference, and recent decision memories.\n- Pair it with a **time-decay floor** (`0.85` min weight) so pinned preferences never drop out.",
+      meta: {
+        sense: {
+          intent: "code",
+          confidence: 0.91,
+          language: "en",
+          complexity: "medium",
+          budget_tokens: 1408,
+          retrieval: "Hybrid RRF+MMR",
+          latency_ms: 1.1,
+          verdict: "Verified",
+          memories_used: 2,
+          memories: [
+            { content: "Prefers small local models that fit in 8 GB of memory.", score: 0.94 },
+            { content: "Prefers short answers with bullet points and code examples.", score: 0.84 },
+          ],
+        },
+      },
+    });
+
     const conversationA = make("c_mock_kiwi", "Kiwi conservation notes", "qwen3.8-2b", 4 * MINUTE);
     this._seedMessage(conversationA, {
       role: "user",
@@ -358,6 +444,20 @@ export class MockBackend {
       ago: 8 * MINUTE,
       content:
         "Short version:\n\n- Predator-free islands are seeing **steady population growth**.\n- Community trapping removed tens of thousands of predators this season.\n- Rowi and Haast tokoeka remain the rarest species.\n\nWant the links?",
+      meta: {
+        sense: {
+          intent: "web research",
+          confidence: 0.93,
+          language: "en",
+          complexity: "low",
+          budget_tokens: 768,
+          retrieval: "Hybrid RRF+MMR",
+          latency_ms: 0.9,
+          verdict: "Verified",
+          memories_used: 1,
+          memories: [{ content: "Prefers short answers with bullet points and code examples.", score: 0.83 }],
+        },
+      },
     });
     this._seedMessage(conversationA, {
       role: "user",
@@ -394,6 +494,20 @@ export class MockBackend {
       role: "assistant",
       ago: 3 * MINUTE,
       content: "Saved it to `kiwi-notes.md`. Say the word if you want a version with sources.",
+      meta: {
+        sense: {
+          intent: "workspace",
+          confidence: 0.95,
+          language: "en",
+          complexity: "low",
+          budget_tokens: 768,
+          retrieval: "Hybrid RRF+MMR",
+          latency_ms: 1.2,
+          verdict: "Verified",
+          memories_used: 1,
+          memories: [{ content: "Workspace is ~/Kiwibro and notes live in notes.md.", score: 0.88 }],
+        },
+      },
     });
 
     const conversationB = make("c_mock_csv", "CSV cleanup script", "qwen3.8-2b", HOUR);
@@ -408,6 +522,23 @@ export class MockBackend {
       ago: HOUR + 29 * MINUTE,
       content:
         "Here's a compact one that trims whitespace, drops empty rows, and normalises dates.\n\n```python\nimport csv\nfrom pathlib import Path\n\nsource = Path(\"expenses.csv\")\nwith source.open(newline=\"\") as fh:\n    rows = [row for row in csv.DictReader(fh) if any(row.values())]\n\nfor row in rows:\n    row[\"description\"] = row[\"description\"].strip()\n    row[\"amount\"] = f\"{float(row['amount']):.2f}\"\n\nwith source.with_name(\"expenses-clean.csv\").open(\"w\", newline=\"\") as fh:\n    writer = csv.DictWriter(fh, fieldnames=rows[0].keys())\n    writer.writeheader()\n    writer.writerows(rows)\n```\n\nRun it with `python clean_csv.py`. It writes a sibling file, so the original is never touched.",
+      meta: {
+        sense: {
+          intent: "code",
+          confidence: 0.97,
+          language: "en",
+          complexity: "medium",
+          budget_tokens: 1408,
+          retrieval: "Hybrid RRF+MMR",
+          latency_ms: 1.3,
+          verdict: "Verified",
+          memories_used: 2,
+          memories: [
+            { content: "Wants Python examples to stay dependency-free where possible.", score: 0.95 },
+            { content: "Prefers short answers with bullet points and code examples.", score: 0.86 },
+          ],
+        },
+      },
     });
     this._seedMessage(conversationB, {
       role: "user",
@@ -419,6 +550,20 @@ export class MockBackend {
       ago: HOUR,
       content:
         "Added a guard when filtering:\n\n```python\nrows = [\n    row for row in csv.DictReader(fh)\n    if any(row.values()) and float(row[\"amount\"] or 0) >= 0\n]\n```\n\nNegative refunds are now left out.",
+      meta: {
+        sense: {
+          intent: "code",
+          confidence: 0.92,
+          language: "en",
+          complexity: "low",
+          budget_tokens: 768,
+          retrieval: "Hybrid RRF+MMR",
+          latency_ms: 0.8,
+          verdict: "Verified",
+          memories_used: 1,
+          memories: [{ content: "Wants Python examples to stay dependency-free where possible.", score: 0.82 }],
+        },
+      },
     });
 
     const conversationC = make(
@@ -426,7 +571,7 @@ export class MockBackend {
       "Ubuntu theme tweaks",
       "spark-x2.6-4b",
       26 * HOUR,
-      "Earlier in this chat we settled on the Ubuntu font stack, 14 px body text, a 264 px sidebar and 12–14 px corner radii. The remaining tweaks were hover states and scrollbar width.",
+      "Earlier in this chat we settled on a warm botanical paper palette, 14 px UI text, a 272 px sidebar and architectural corner radii.",
       true,
     );
     this._seedMessage(conversationC, {
@@ -439,6 +584,20 @@ export class MockBackend {
       reasoning: "Keep the advice short and concrete.",
       ago: 26 * HOUR + 11 * MINUTE,
       content: "Three quick wins:\n\n1. Enable **fractional scaling** for a sharper UI.\n2. Set `org.gnome.mutter experimental-features` for VRR.\n3. Drop the window title bars where the header bar already exists.",
+      meta: {
+        sense: {
+          intent: "terminal",
+          confidence: 0.86,
+          language: "en",
+          complexity: "low",
+          budget_tokens: 768,
+          retrieval: "Hybrid RRF+MMR",
+          latency_ms: 1.0,
+          verdict: "Verified",
+          memories_used: 1,
+          memories: [{ content: "Building Kiwibro, a local-first AI agent for Linux.", score: 0.78 }],
+        },
+      },
     });
 
     const conversationD = make("c_mock_trip", "Wellington weekend", "qwen3.8-2b", 3 * 24 * HOUR);
@@ -452,12 +611,28 @@ export class MockBackend {
       reasoning: "Two days, low intensity, coffee stops.",
       ago: 3 * 24 * HOUR,
       content:
-        "**Saturday** — Te Papa in the morning, lunch at the waterfront,Cuban coffee on Cuba Street, sunset at Mount Victoria.\n\n**Sunday** — Zealandia early, brunch in Aro Valley, slow walk through the Botanic Garden.",
+        "**Saturday** — Te Papa in the morning, lunch at the waterfront, coffee on Cuba Street, sunset at Mount Victoria.\n\n**Sunday** — Zealandia early, brunch in Aro Valley, slow walk through the Botanic Garden.",
+      meta: {
+        sense: {
+          intent: "planning",
+          confidence: 0.94,
+          language: "en",
+          complexity: "medium",
+          budget_tokens: 1408,
+          retrieval: "Hybrid RRF+MMR",
+          latency_ms: 1.1,
+          steered: true,
+          verdict: "Steered",
+          steer_note: "Kiwi Sense tightened the draft to match your preference for concise replies.",
+          memories_used: 1,
+          memories: [{ content: "Prefers short answers with bullet points and code examples.", score: 0.81 }],
+        },
+      },
     });
 
     const emptyConversation = make("c_mock_empty", "New chat", null, 0);
-    this.conversations = [conversationA, conversationB, conversationC, conversationD, emptyConversation];
-    this.conversations[1].pinned = true;
+    this.conversations = [conversationSense, conversationA, conversationB, conversationC, conversationD, emptyConversation];
+    this.conversations[2].pinned = true;
   }
 
   _seedMessage(conversation, partial) {
@@ -559,7 +734,6 @@ export class MockBackend {
     return conversation;
   }
 
-  // "local" (Kiwibro runs models itself) unless a server address is set ("attached").
   _engineMode() {
     return this.settings.server_url ? "attached" : "local";
   }
@@ -571,7 +745,6 @@ export class MockBackend {
       : "The engine isn't installed yet";
   }
 
-  /* Kiwi Mind: what the page sees. Bytes on disk come from the download in progress, if any. */
   _mindDone() {
     const dl = this.mindDl;
     if (!dl) return this.mindParam === "downloading" || this.mindParam === "error" ? MIND_PARTIAL : 0;
@@ -649,13 +822,45 @@ export class MockBackend {
     return { ok: true, download: this._mindState().download };
   }
 
+  _senseAnalyze(text = "") {
+    const value = String(text || "");
+    const intent = /\b(code|python|script|rust|function|bug)\b/i.test(value)
+      ? "code"
+      : /\b(search|news|web|online)\b/i.test(value)
+        ? "web research"
+        : /\b(file|save|note|workspace)\b/i.test(value)
+          ? "workspace"
+          : "chat";
+    const complexity = value.length > 140 ? "high" : value.length > 48 ? "medium" : "low";
+    const budget_tokens = complexity === "high" ? 2048 : complexity === "medium" ? 1408 : 768;
+    const matched = this.memories.slice(0, 3).map((m, idx) => ({
+      id: m.id,
+      kind: m.kind,
+      content: m.content,
+      score: Number((0.93 - idx * 0.06).toFixed(2)),
+    }));
+    return {
+      ok: true,
+      intent,
+      confidence: 0.92,
+      language: "en",
+      complexity,
+      budget_tokens,
+      retrieval: "Hybrid RRF+MMR",
+      latency_ms: 1.2,
+      verdict: "Verified",
+      memories_used: matched.length,
+      memories: matched,
+    };
+  }
+
   _health() {
     const error = this._engineError();
     return {
       ok: true,
       engine: this._engineMode(),
       engine_ok: !this.offline,
-      online: !this.offline, // ?offline=1 also stands for "no internet" here
+      online: !this.offline,
       ...(error ? { engine_error: error } : {}),
       model: this.currentModel,
       busy: false,
@@ -700,7 +905,6 @@ export class MockBackend {
     const route = url.pathname;
     const verb = method.toUpperCase();
 
-    // The model manager and the notes panel keep their fake data in their own files.
     const fail = (status, code, message) => {
       throw new MockApiError(status, code, message);
     };
@@ -714,6 +918,20 @@ export class MockBackend {
     if (route === "/api/mind" && verb === "GET") return this._mindState();
     if (route === "/api/mind/download" && verb === "POST") return this._mindStart();
     if (route === "/api/mind/download/cancel" && verb === "POST") return this._mindCancel();
+
+    if (route === "/api/sense/status" && verb === "GET") {
+      return {
+        ok: true,
+        enabled: Boolean(this.settings.sense_enabled),
+        retrieval: "Hybrid RRF+MMR",
+        adaptive_budget: true,
+        runtime: "sense.wasm",
+      };
+    }
+
+    if (route === "/api/sense/analyze" && verb === "POST") {
+      return this._senseAnalyze(body?.text || "");
+    }
 
     if (route === "/api/bootstrap" && verb === "GET") {
       return {
@@ -934,7 +1152,6 @@ export class MockBackend {
       return { ok: true, settings: clone(this.settings) };
     }
 
-    // Safe copy is not part of the demo: every chat reads as having no copy open.
     if (route === "/api/safecopy/status" && verb === "GET") {
       return { ok: true, active: false, real: null, work: null, changed_files: 0, disk_bytes: 0, left_out: [], applied: false, can_undo: false };
     }
@@ -1128,7 +1345,9 @@ export class MockBackend {
       context: this._context(conversation),
     });
 
-    // Who writes the reply: Kiwi Mind when usable; a message that says "helper" also shows the helper.
+    const senseTrace = this._senseAnalyze(turn.message);
+    send("sense", senseTrace);
+
     const mind = this._mindState();
     if (mind.usable) {
       send("brain", { brain: "kiwimind", skill: "chat", hard: false });
@@ -1139,9 +1358,9 @@ export class MockBackend {
 
     const wantsTool = /\b(search|web|save|file|command|shell|run|notes|news|script)\b/i.test(turn.message);
     try {
-      if (/\bcomponents?\b/i.test(turn.message)) await this._componentFlow({ turn, send, wait });
-      else if (wantsTool) await this._toolFlow({ turn, send, wait, signal });
-      else await this._answerFlow({ turn, send, wait, signal });
+      if (/\bcomponents?\b/i.test(turn.message)) await this._componentFlow({ turn, send, wait, senseTrace });
+      else if (wantsTool) await this._toolFlow({ turn, send, wait, signal, senseTrace });
+      else await this._answerFlow({ turn, send, wait, signal, senseTrace });
     } catch (error) {
       if (!turn.aborted) throw error;
     }
@@ -1160,10 +1379,11 @@ export class MockBackend {
       aborted: false,
       model: turn.model,
       usage: turn.usage,
+      sense: senseTrace,
     });
   }
 
-  async _answerFlow({ turn, send, wait }) {
+  async _answerFlow({ turn, send, wait, senseTrace }) {
     send("status", { phase: "thinking", label: "Thinking" });
     await wait(420);
     const reasoning =
@@ -1177,7 +1397,7 @@ Here's what I can do:
 
 - **Chat** with any GGUF model on this computer
 - **Use tools**: search the web, read and write files, run shell commands
-- **Remember** durable facts between conversations
+- **Remember** durable facts between conversations with Hybrid RRF+MMR retrieval
 - **Compact** long chats automatically, so you never hit a context wall
 
 A tiny example:
@@ -1198,6 +1418,7 @@ Ask me to *find something online*, *edit a file* or *run a command*. I ask befor
       content: answer,
       reasoning,
       model: turn.model,
+      meta: { sense: senseTrace },
     });
 
     const compacted = /summar/i.test(turn.message);
@@ -1223,8 +1444,7 @@ Ask me to *find something online*, *edit a file* or *run a command*. I ask befor
     }
   }
 
-  // A reply that looks through the component library (mock data only).
-  async _componentFlow({ turn, send, wait }) {
+  async _componentFlow({ turn, send, wait, senseTrace }) {
     const conversation = turn.conversation;
     send("status", { phase: "tool", label: "Using a tool" });
     await wait(300);
@@ -1249,12 +1469,16 @@ Ask me to *find something online*, *edit a file* or *run a command*. I ask befor
     });
     const answer = "The component library has a starter for a single web page. Start from `mock/web-page`.";
     await this._streamText(turn, send, wait, "delta", answer, { size: 6, delay: 22 });
-    this._addMessage(conversation, { role: "assistant", content: answer, model: turn.model });
+    this._addMessage(conversation, {
+      role: "assistant",
+      content: answer,
+      model: turn.model,
+      meta: { sense: senseTrace },
+    });
   }
 
-  async _toolFlow({ turn, send, wait, signal }) {
+  async _toolFlow({ turn, send, wait, signal, senseTrace }) {
     const conversation = turn.conversation;
-    // Mirrors plan.TurnPlan.statuses() for "search…, summarise…, then save a note".
     const steps = [
       { n: 1, text: "look up the latest kiwi conservation news", kind: "web", done: false },
       { n: 2, text: "summarise it in a few lines", kind: "answer", done: false },
@@ -1362,7 +1586,6 @@ I'll save these three points for you.`;
       summary: "Save a 6-line summary to kiwi-notes.md",
       risk: "write",
       timeout_s: 120,
-      // Mirrors safety.decide for this call under the supervised autonomy mode.
       level: "low",
       reasons: ["writes new file kiwi-notes.md"],
       source: "permission",
@@ -1387,7 +1610,7 @@ I'll save these three points for you.`;
       });
       const denied = "Understood — I didn't write anything. The summary is above if you want to copy it.";
       await this._streamText(turn, send, wait, "delta", denied, { size: 7, delay: 24 });
-      this._addMessage(conversation, { role: "assistant", content: denied, model: turn.model });
+      this._addMessage(conversation, { role: "assistant", content: denied, model: turn.model, meta: { sense: senseTrace } });
       send("context", { used: 4320, budget: 30720, percent: 14, compacted: false });
       return;
     }
@@ -1412,7 +1635,12 @@ I'll save these three points for you.`;
     const finale =
       "Saved to `kiwi-notes.md` in your workspace. Want me to draft a short update for the team too?";
     await this._streamText(turn, send, wait, "delta", finale, { size: 5, delay: 22 });
-    this._addMessage(conversation, { role: "assistant", content: finale, model: turn.model });
+    this._addMessage(conversation, {
+      role: "assistant",
+      content: finale,
+      model: turn.model,
+      meta: { sense: senseTrace },
+    });
     plan(2);
 
     send("context", { used: 5840, budget: 30720, percent: 19, compacted: false });

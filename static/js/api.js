@@ -246,6 +246,12 @@ export const api = {
   patchNote: (id, patch) => request(`/api/notes/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
   deleteNote: (id) => request(`/api/notes/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
+  // Kiwi Sense: local ML reader status + one-shot analysis of a text.
+  // Both go through request(), so ?mock=1 routes them to MockBackend.request
+  // (mock.js handles GET /api/sense/status and POST /api/sense/analyze).
+  senseStatus: () => request("/api/sense/status"),
+  senseAnalyze: (text) => request("/api/sense/analyze", { method: "POST", body: { text } }),
+
   settings: () => request("/api/settings"),
   patchSettings: (patch) => request("/api/settings", { method: "PATCH", body: patch }),
   workspace: () => request("/api/workspace"),

@@ -289,6 +289,8 @@ def suggest(message: str, library: Library | None = None) -> Component | None:
             continue
         if any(_says(said, _sequence(phrase)) >= 0 for phrase in component.unless):
             continue
+        if component.name == "web/scene-3d" and scene_request(text):
+            return component
         hits = [(len(phrase), _says(said, phrase)) for phrase in map(_sequence, component.match)]
         hits = [(length, at) for length, at in hits if at >= 0]
         if hits:
@@ -307,6 +309,8 @@ def called_for(component: Component, message: str) -> bool:
     said = _sequence(message or "")
     if any(_says(said, _sequence(phrase)) >= 0 for phrase in component.unless):
         return False
+    if component.name == "web/scene-3d" and scene_request(message):
+        return True
     return any(_says(said, _sequence(phrase)) >= 0 for phrase in component.match)
 
 
@@ -317,14 +321,22 @@ _SCENE_HEADER = re.compile(
     r"animate[sd]?|animation|nice|three\.?js|3d|scene|of|with|where|show(?:s|ing)?|__file__))*\s*",
     re.IGNORECASE,
 )
-_ACTOR = r"kiwi(?: bird)?|bird|duck|chicken|penguin|cat|dog|fox|rabbit|sheep|cow|horse|pig|mouse|bear|deer|frog|person|robot|car|truck|bus|boat|plane|rocket"
+_DANCER = r"kiwi(?: bird)?|bird|duck|chicken|penguin|cat|dog|fox|rabbit|sheep|cow|horse|pig|mouse|bear|deer|frog|person|robot"
+_ACTOR = _DANCER + r"|car|truck|bus|boat|plane|rocket"
 _PLACE = r"tree|pine|palm|rock|pond|campfire|house|hut|barn|tower|lighthouse|tent|windmill|bench|flag"
 _SCENE_ACTION = re.compile(
-    rf"\b(?P<actor>{_ACTOR})\s+(?:is\s+)?(?:"
+    rf"\b(?P<actor>{_ACTOR})\s+(?:(?:that|which)\s+)?(?:is\s+)?(?:"
     rf"(?P<dance>danc(?:e|es|ing))|"
     rf"(?P<move>walk(?:s|ing)?|run(?:s|ning)?|fl(?:y|ies|ying)|hop(?:s|ping)?|driv(?:e|es|ing)|hug(?:s|ging)?)"
     rf"\s+(?:(?:up\s+)?to(?:wards?)?\s+)?(?:a[n]?\s+|the\s+)?(?P<place>{_PLACE})"
     r"(?P<hug>\s+and\s+hug(?:s|ging)?\s+it|\s+and\s+stop(?:s|ping)?)?)\b",
+    re.IGNORECASE,
+)
+_SCENE_DANCER = re.compile(rf"\b(?P<dancing>dancing\s+)?(?P<actor>{_DANCER})\b", re.IGNORECASE)
+_ANIMATED = re.compile(r"\banimat(?:e(?:d|s)?|ion)\b", re.IGNORECASE)
+_HTML = re.compile(r"\bhtml\b", re.IGNORECASE)
+_SCENE_FORMAT = re.compile(
+    r"^\s*(?:for\s+me\b\s*)?(?:(?:as|in|using)\s+(?:an?\s+)?html(?:\s+file)?\b)?\s*",
     re.IGNORECASE,
 )
 _SCENE_SKY = re.compile(
@@ -342,6 +354,12 @@ _QUALITY_REQUEST = re.compile(r"make sure it works(?: and looks good)?\b", re.IG
 _REQUESTED_HTML = re.compile(r"(?<![\w./\\-])(?:[a-z0-9][a-z0-9_-]*)\.html?(?![\w./\\-])", re.IGNORECASE)
 
 
+def requested_scene_filename(message: str) -> str | None:
+    """The one explicit HTML basename named in a scene request, if any."""
+    names = _REQUESTED_HTML.findall(message or "")
+    return names[0] if len(names) == 1 else None
+
+
 def scene_request(message: str) -> dict[str, str] | None:
     """Translate a complete, supported one-actor request into scene lines. Other requests need design work."""
     text = (message or "").strip()
@@ -353,14 +371,20 @@ def scene_request(message: str) -> dict[str, str] | None:
     name = filenames[0].group() if filenames else ""
     # Mark the filename so the header can allow it without accepting arbitrary words or path fragments.
     header_text = re.sub(r"""["'\x60]""", "", _REQUESTED_HTML.sub("__file__", text))
+    html = bool(name or _HTML.search(header_text))
     action = _SCENE_ACTION.search(header_text)
-    if action is None or not _SCENE_HEADER.fullmatch(header_text[:action.start()]):
+    actor_match = action or (_SCENE_DANCER.search(header_text) if html else None)
+    if actor_match is None:
         return None
-    values = {}
-    if name:
-        values["filename"] = name
-    tail = _QUALITY_REQUEST.sub("", header_text[action.end():]).strip(" .!,;")
-    for clause in re.split(r"\s*[.!;,]\s*|\s+and\s+|\bwith\s+(?=(?:the\s+)?(?:sky|ground)\b)", tail):
+    header = header_text[:actor_match.start()]
+    if not _SCENE_HEADER.fullmatch(header):
+        return None
+    if action is None and not (actor_match["dancing"] or _ANIMATED.search(header)):
+        return None
+    values: dict[str, str] = {}
+    tail = _QUALITY_REQUEST.sub("", header_text[actor_match.end():])
+    tail = _SCENE_FORMAT.sub("", tail, count=1).strip(" .!,;")
+    for clause in re.split(r"\s*[.!;,]\s*|\band\s+|\bwith\s+(?=(?:the\s+)?(?:sky|ground)\b)", tail):
         clause = clause.strip()
         if not clause:
             continue
@@ -371,12 +395,16 @@ def scene_request(message: str) -> dict[str, str] | None:
             if key in values:
                 return None
             values[key] = value.lower()
-    actor = action["actor"].lower()
-    if action["dance"]:
+    actor = actor_match["actor"].lower()
+    if action is None or action["dance"]:
         values.update(title=f"{actor.capitalize()} dancing", scene=f"{actor} dances\nrepeat")
     else:
-        movement = header_text[action.start("actor"):action.end()].lower()
+        movement = f"{actor} {header_text[action.start('move'):action.end()].lower()}"
         values.update(title=f"{actor.capitalize()} and {action['place'].lower()}", scene=movement)
+    if name:
+        values["filename"] = name
+    elif html:
+        values["filename"] = values["title"].lower().replace(" ", "-") + ".html"
     return values
 
 

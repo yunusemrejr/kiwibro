@@ -258,12 +258,13 @@ export function createShowFiles({ api, getConversationId, getSettings, onFolderC
     return box;
   }
 
-  function media(file) {
+  function media(file, eager = false) {
+    const loading = eager ? "eager" : "lazy";
     const bar = (expand) => el("div", { class: "rich-bar" }, expand ? [el("button", { type: "button", class: "rich-expand", "aria-expanded": "false", text: "Expand" })] : []);
     if (file.kind === "html") {
       const frame = el("iframe", {
         class: "rich-frame", title: `Preview of ${file.path}`, sandbox: "allow-scripts",
-        referrerpolicy: "no-referrer", loading: "lazy", src: file.url,
+        referrerpolicy: "no-referrer", loading, src: file.url,
       });
       return el("div", { class: "rich-preview" }, [frame, bar(true)]);
     }
@@ -274,18 +275,18 @@ export function createShowFiles({ api, getConversationId, getSettings, onFolderC
     if (file.kind === "audio") {
       return el("div", { class: "rich-preview" }, [el("audio", { class: "rich-audio", controls: true, preload: "none", src: file.url, "aria-label": file.path })]);
     }
-    const image = el("img", { class: file.kind === "svg" ? "rich-image" : "rich-image rich-photo", alt: file.path, loading: "lazy", decoding: "async", src: file.url });
+    const image = el("img", { class: file.kind === "svg" ? "rich-image" : "rich-image rich-photo", alt: file.path, loading, decoding: "async", src: file.url });
     return el("div", { class: "rich-preview rich-media" }, [image, bar(true)]);
   }
 
-  function card(file, data) {
+  function card(file, data, eager) {
     return el("div", { class: "shown-card", role: "group", "aria-label": file.path }, [
       el("div", { class: "shown-head" }, [
         icon(KIND_ICON[file.kind] || "file"),
         el("span", { class: "shown-name", title: file.path, text: file.path }),
         actions(file, data),
       ]),
-      media(file),
+      media(file, eager),
     ]);
   }
 
@@ -320,9 +321,10 @@ export function createShowFiles({ api, getConversationId, getSettings, onFolderC
     return { shown, listed: files.filter((file) => !shown.includes(file)) };
   }
 
-  /** After a turn: what its tool calls wrote or named, shown under the reply. */
-  async function showTurn(flow, calls, since, onGrow) {
+  /** Show files from the turn and previews the user explicitly requested. */
+  async function showTurn(flow, calls, since, onGrow, { requested = [], eager = false } = {}) {
     const { written, named } = collectFiles(calls);
+    written.unshift(...requested);
     const id = getConversationId();
     if (!id || !(written.length || named.length)) return;
     const holder = el("div", { class: "shown", hidden: true });
@@ -333,7 +335,8 @@ export function createShowFiles({ api, getConversationId, getSettings, onFolderC
       if (!files.length || !holder.isConnected || id !== getConversationId()) return holder.remove();
       const [folder, picked] = await Promise.all([info(), pick(files)]);
       if (!holder.isConnected || id !== getConversationId()) return;
-      holder.append(...(folder ? [whereNode(folder)] : []), ...picked.shown.map((file) => card(file, folder)));
+      holder.append(...(folder ? [whereNode(folder)] : []),
+        ...picked.shown.map((file) => card(file, folder, eager && requested.includes(file.abs))));
       if (picked.listed.length) holder.append(el("div", { class: "shown-list" }, picked.listed.map((file) => row(file, folder))));
       holder.hidden = false;
       onGrow?.();

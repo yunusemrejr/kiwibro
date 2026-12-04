@@ -1127,6 +1127,7 @@ const STOPS = [
         ["47 kits", "Web pages, 3D scenes, music, dashboards, tables, charts, flowcharts, servers, terminal apps, command-line tools, scripts, tests and Ubuntu apps. Files pass the same safety checks as other writes."],
         ["30 recipes", "For code, the browser, the terminal, documents and data. The steps use Kiwibro's tools and arrive with the message."],
         ["3D and animation", "The scene kit handles supported actors, movement, sky and ground. Requests outside that set use a custom scene. Page checks look for load errors, layout and visible motion. The 3D kit exposes actor motion separately from camera movement."],
+        ["Artifact delivery", "A request to create an HTML file stays open until the requested output has been saved. For a follow-up redesign, Kiwibro carries the original subject and motion into its checks and keeps the existing file in view."],
         ["Exact answers", "Standalone arithmetic and unit conversions use the calculator directly. Longer problems can include code-computed values in context. The physics reference supplies formulas and assumptions for supported topics."],
       ],
     },
@@ -1142,6 +1143,7 @@ const STOPS = [
       model: [["Nothing to learn", "The model writes the file as before. Showing it is the app's work and takes no room in the context window."]],
       app: [
         ["What is shown", "Pages, SVG drawings, pictures, video and sound that a turn wrote, or named in the output of a command it ran."],
+        ["Show it again", "A request to show the last delivered file opens its preview from the current workspace. The chat keeps the reference so the card can display after a reload."],
         ["Sealed frame", "A sandboxed frame with an origin of its own. Its content security policy lets scripts run and load from the page's folder and four public script libraries, and from nowhere else."],
         ["Kept light", "A preview loads when it scrolls into view, nothing plays by itself, and a file over 5 MB is listed instead of shown."],
         ["Looked at first", "Before a reply about a page is final, Kiwibro opens the page in Chrome and has what is wrong fixed. A message that starts with /goal looks harder."],

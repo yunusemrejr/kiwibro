@@ -263,8 +263,9 @@ def test_an_old_walk_is_not_reused(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
 def test_a_walk_is_not_reused_once_the_free_space_moved(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     _tree(tmp_path)
-    _run(tmp_path)
     usage = desktop.shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(desktop.shutil, "disk_usage", lambda _path: usage)
+    _run(tmp_path)
     moved = usage._replace(free=usage.free - desktop.DISK_REUSE_DRIFT - 1)
     monkeypatch.setattr(desktop.shutil, "disk_usage", lambda _path: moved)
     walked = _walks(monkeypatch)

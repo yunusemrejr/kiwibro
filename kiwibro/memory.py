@@ -6,12 +6,14 @@ import json
 import logging
 import re
 import threading
+import time
 import unicodedata
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from typing import Any, Callable
 
-from . import autofacts, config, inference, ledger, notes, prompts, sense, terms
+from . import autofacts, config, inference, ledger, notes, prompts, recall, sense, terms
 from .context import estimate_tokens
 from .db import Database
 from .llm import LLMClient, LLMError, TurnAborted, parse_json_loose
@@ -22,6 +24,7 @@ log = logging.getLogger(__name__)
 DEDUPE_SEQ_RATIO = 0.86
 DEDUPE_JACCARD = 0.72
 MEANING_MATCH = 0.41  # cosine from Kiwi Sense at which a memory rides along without a shared word
+DENSE_TOP_K = 6  # independent meaning hits handed to RRF next to the word-ranked list
 MEMORY_PROMPT_TOKEN_CAP = 800
 MAX_OPS_PER_TURN = 5
 MIN_CONTENT = 3
@@ -517,6 +520,7 @@ class MemoryEngine:
         self.db = db
         self.llm = llm
         self._settings = settings_provider
+        self._vectors = recall.EmbeddingCache()
         self._failed_windows: dict[str, tuple[int, int]] = {}  # conversation -> (through_seq, failures)
 
     # --- retrieval ---------------------------------------------------------
@@ -551,13 +555,22 @@ class MemoryEngine:
         return pool
 
     def retrieve(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
+        """The memories that bear on the message, best first (see ``retrieve_with_trace``)."""
+        return self.retrieve_with_trace(query, limit)[0]
+
+    def retrieve_with_trace(self, query: str, limit: int = 12) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Gather candidates (pinned + search + recently used), then rank them.
 
         Pinned memories always lead. The rest are ordered by query-token
         overlap, then by most recent use/update — so the token-capped prompt
         block spends its budget on the most relevant memories first instead
         of whichever happened to be updated last.
+
+        Also reports what the hybrid pass did (lexical/dense hits, RRF fused
+        candidates, selected, pruned by MMR, elapsed ms). Every candidate
+        vector comes from ``self._vectors``, so a warm turn re-embeds nothing.
         """
+        started = time.perf_counter()
         seen: set[str] = set()
         candidates: list[dict[str, Any]] = []
 
@@ -578,20 +591,43 @@ class MemoryEngine:
         if (query or "").strip():
             add(self._search_pool(query))
         add(self.db.recently_used_memories(8))
-        # Every injected line costs prefill on a small model: beyond the pinned memories and
-        # the profile, only memories that share a key term (not a function word) with the
-        # message ride along.
         query_keys = terms.key_terms(query or "")
         relevant = [m for m in candidates if query_keys & _memory_keys(m)]
         relevant_ids = {m["id"] for m in relevant}
-        if not relevant:
-            for memory in self._meaning_matches(query):
-                relevant_ids.add(memory["id"])
-                add([memory])
-        relevant_ids = _bearing(query, [m for m in candidates if m["id"] in relevant_ids and not m.get("pinned")
+        relevant_ids = _bearing(query, [m for m in relevant if not m.get("pinned")
                                         and not is_profile(m)], relevant_ids)
+        lexical = [m for m in relevant if m["id"] in relevant_ids]
+        scores = recall.bm25_scores(terms.content_words(query or ""),
+                                    [terms.content_words(str(m.get("content") or "")) for m in lexical])
+        lexical = [m for _, m in sorted(zip(scores, lexical), key=lambda pair: -pair[0])]
+        dense = self._meaning_matches(query)
+        add(dense)
+        relevant_ids.update(m["id"] for m in dense)
+        fused = recall.rrf_fuse([[m["id"] for m in lexical], [m["id"] for m in dense]])
         kept = [m for m in candidates if m.get("pinned") or is_profile(m) or m["id"] in relevant_ids]
-        result = self._rank(kept, query)[:limit]
+        reader = sense.shared()
+        vectors = {}
+        if reader is not None:
+            for m in kept:
+                text = str(m.get("content") or "")
+                vectors[m["id"]] = recall.sense_vector(self._vectors, reader, m["id"], text, terms.gist)
+
+        def rank_score(m):
+            raw_date = m.get("last_used_at") or m.get("updated_at") or ""
+            try:
+                date = datetime.fromisoformat(str(raw_date).replace("Z", "+00:00"))
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                age = max(0.0, (datetime.now(timezone.utc) - date).total_seconds() / 86400)
+            except (ValueError, TypeError, OverflowError):
+                age = 0.0
+            decay = recall.ebbinghaus_decay(age, use_count=int(m.get("use_count") or 0), pinned=bool(m.get("pinned")))
+            importance = max(0.0, min(1.0, float(m.get("importance") or 0)))
+            return (2.0 if m.get("pinned") else 0.0) + (1.0 if is_profile(m) else 0.0) + fused.get(m["id"], 0.0) * 30 * (0.7 + 0.3 * decay) + importance * 0.05
+
+        result = recall.mmr_select(kept, score_fn=rank_score,
+                                   sim_fn=lambda a, b: max(0.0, recall.cosine(vectors.get(a["id"]), vectors.get(b["id"]))),
+                                   k=limit, lambda_param=0.74)
         # Only a memory that matched counts as used; counting every injected one made the
         # same memories win forever (use_count feeds the ranking).
         used = [m["id"] for m in result if m["id"] in relevant_ids]
@@ -600,12 +636,24 @@ class MemoryEngine:
                 self.db.mark_memories_used(used)
             except Exception:  # pragma: no cover - defensive
                 log.warning("could not mark memories as used", exc_info=True)
-        return result
+        trace = {
+            "lexical_hits": len(lexical),
+            "dense_hits": len(dense),
+            "fused": len(fused),
+            "selected": len(result),
+            "mmr_pruned": max(0, len(kept) - len(result)),
+            "elapsed_ms": (time.perf_counter() - started) * 1000,
+        }
+        return result, trace
 
     def _meaning_matches(self, query: str) -> list[dict[str, Any]]:
-        """When no memory shares a word with the message: the one that answers it in other
-        words ("my wife" finds "married to Selin"). Read by Kiwi Sense; nothing when it is
-        unavailable. One-line memories give it little to read, so only the closest one rides."""
+        """The memories closest in meaning to the message, in other words or the same
+        ("my wife" finds "married to Selin"). Read by Kiwi Sense; nothing when it is
+        unavailable. Up to ``DENSE_TOP_K`` independent hits ride along so RRF has a real
+        dense list to fuse with the word list, and each must be closer than
+        ``sense.MEANING_MATCH`` on text the embeddings read (coverage >= 0.5, which
+        ``sense_vector`` enforces when it embeds a memory the first time).
+        """
         asked = terms.gist(query or "")
         if not asked or _small_talk(query):
             return []
@@ -613,13 +661,26 @@ class MemoryEngine:
         if reader is None:
             return []
         try:
-            memories = self.db.all_memories()
-            hits = reader.nearest(asked, [terms.gist(str(m.get("content") or "")) for m in memories], limit=1,
-                                  floor=MEANING_MATCH)
+            query_vector = recall.sense_vector(self._vectors, reader, ("query", asked), asked)
+            if query_vector is None:
+                return []
+            hits = []
+            for memory in self.db.all_memories():
+                text = str(memory.get("content") or "")
+                vector = recall.sense_vector(self._vectors, reader, memory["id"], text, terms.gist)
+                score = recall.cosine(query_vector, vector)
+                if score >= MEANING_MATCH:
+                    hits.append((score, memory))
+            hits.sort(key=lambda pair: -pair[0])
+            if not hits:
+                return []
+            # The top hit leads; others ride along only when they are close to it and
+            # confident, so a 0.43 borderline neighbour cannot fuse into RRF as an equal.
+            floor = max(0.46, hits[0][0] - 0.03)
+            return [hits[0][1]] + [memory for score, memory in hits[1:DENSE_TOP_K] if score >= floor]
         except Exception:  # pragma: no cover - defensive
             log.warning("meaning search over memories failed", exc_info=True)
             return []
-        return [memories[index] for index, _score in hits]
 
     def _profile(self, brief: bool = False) -> list[dict[str, Any]]:
         """Who the user is and how to reply: useful on every turn (PROFILE_SLOTS, plus the
@@ -839,6 +900,23 @@ class MemoryEngine:
             stored = memory.get("normalized") or normalize(memory.get("content") or "")
             if _similar_normalized(normalised, tokens, stored, _tokens(stored)):
                 return memory
+        reader = sense.shared()
+        if reader is not None:
+            # Semantic matches can have no words in common, so FTS is not a safe gate.
+            pool = existing if existing is not None else self.db.all_memories()
+            query_vector = recall.sense_vector(self._vectors, reader, ("dedup", normalised), normalised)
+            if query_vector is not None:
+                for memory in pool:
+                    text = normalize(memory.get("content") or "")
+                    vector = recall.sense_vector(self._vectors, reader, ("dedup", memory["id"]), text)
+                    incoming_names = set(re.findall(r"\b(?:[A-Z][\w]*|\d[\w]*)\b", content)) - {"User", "I"}
+                    stored_names = set(re.findall(r"\b(?:[A-Z][\w]*|\d[\w]*)\b", memory.get("content") or "")) - {"User", "I"}
+                    negations = {"no", "not", "never", "without", "neither", "nor", "doesn't", "don't"}
+                    incoming_negation = set(normalised.split()) & negations
+                    stored_negation = set(text.split()) & negations
+                    if (incoming_names == stored_names and bool(incoming_negation) == bool(stored_negation)
+                            and recall.cosine(query_vector, vector) >= 0.86):
+                        return memory
         return None
 
     def remember(

@@ -7,6 +7,7 @@ import { attachmentChips } from "./attachments.js";
 import { renderMarkdown } from "./markdown.js";
 import { enhanceRendered, handleRichClick } from "./richblocks.js";
 import { detailBlock } from "./showfiles.js";
+import { renderSenseTrace } from "./sense_panel.js";
 import {
   el,
   icon,
@@ -595,7 +596,7 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
     return current;
   }
 
-  function finishTurn({ aborted = false } = {}) {
+  function finishTurn({ aborted = false, shownFiles = [] } = {}) {
     if (!current) return;
     const turn = current;
     if (turn.finished) return;
@@ -615,7 +616,8 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
       );
     }
     current = null;
-    showFiles?.showTurn(turn.flow, turn.calls, turn.startedAt / 1000 - 3, scrollIfPinned);
+    showFiles?.showTurn(turn.flow, turn.calls, turn.startedAt / 1000 - 3, scrollIfPinned,
+      { requested: shownFiles, eager: true });
     scrollIfPinned();
   }
 
@@ -758,10 +760,12 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
     let turn = null;
     const startTurn = (message) => {
       const since = Date.parse(message.created_at) / 1000;
-      turn = { calls: [], since: Number.isFinite(since) ? since - 3 : Date.now() / 1000, flow: null };
+      turn = { calls: [], shownFiles: [], since: Number.isFinite(since) ? since - 3 : Date.now() / 1000, flow: null };
     };
     const endTurn = () => {
-      if (turn?.flow && turn.calls.length) showFiles?.showTurn(turn.flow, turn.calls, turn.since, scrollIfPinned);
+      if (turn?.flow && (turn.calls.length || turn.shownFiles.length)) {
+        showFiles?.showTurn(turn.flow, turn.calls, turn.since, scrollIfPinned, { requested: turn.shownFiles });
+      }
       turn = null;
     };
 
@@ -779,6 +783,7 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
       }
       if (message.role !== "assistant") continue;
       if (!turn) startTurn(message);
+      if (Array.isArray(message.meta?.shown_files)) turn.shownFiles.push(...message.meta.shown_files);
 
       const flow = el("div", { class: "assistant-flow" });
       const article = el("article", { class: "msg msg-assistant" }, [flow]);
@@ -836,7 +841,13 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
         if (list.children.length) flow.append(list);
       }
 
-      if (article.querySelector(".md, .tool, .reasoning")) {
+      const senseTrace = message.meta?.sense || message.sense;
+      if (senseTrace) {
+        const traceEl = renderSenseTrace(senseTrace);
+        if (traceEl) flow.append(traceEl);
+      }
+
+      if (article.querySelector(".md, .tool, .reasoning, .sense-trace")) {
         root.append(article);
         turn.flow = flow;
       }
@@ -1048,11 +1059,20 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
     setBrain(text) {
       ensureTurn().brain = text || "";
     },
-    finishDone({ aborted = false, steered = [], acted = "" } = {}) {
+    setSense(trace) {
+      if (!trace) return;
+      const turn = ensureTurn();
+      const traceEl = renderSenseTrace(trace);
+      if (!traceEl) return;
+      const existing = turn.flow.querySelector(".sense-trace");
+      if (existing) existing.replaceWith(traceEl);
+      else turn.flow.append(traceEl);
+    },
+    finishDone({ aborted = false, steered = [], acted = "", shownFiles = [] } = {}) {
       if (current && steered.length) appendChip(current, senseChip(steered));
       if (current && ACTED[acted]) appendChip(current, actedChip(acted));
       if (current?.brain) current.flow.append(el("div", { class: "msg-brain", text: current.brain }));
-      finishTurn({ aborted });
+      finishTurn({ aborted, shownFiles });
     },
     prepareRetry() {
       if (!current) return;

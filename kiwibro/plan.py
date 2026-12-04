@@ -89,6 +89,35 @@ _ASK = re.compile(
 _WANT = re.compile(r"\b(?:want|need|like|give\s+me|get\s+me)\b", re.I)
 _QUESTION = re.compile(r"^(?:what|how|why|when|where|who|which|is|are|was|were|can|could|does|do|did|should)\b", re.I)
 _WRITE_VERB = re.compile(r"\b(write|save|create|make|generate|draft|put|store|export|produce|prepare|compose|dump|jot)\b", re.I)
+_MAKE_ARTIFACT = re.compile(
+    r"^(?:write|save|create|make|build|generate|draft|put|store|export|produce|prepare|compose)\b", re.I,
+)
+_HTML_SUFFIXES = frozenset({".html", ".htm"})
+_HTML_FORMAT = re.compile(
+    r"^\s+(?:me\s+)?(?:(?:an?|the|one|single|animated|interactive|static|responsive|plain|simple|nice|custom|"
+    r"self-contained|standalone)\s+)*html\b|"
+    r"\b(?:in|as|using)\s+(?:(?:an?|one|single|self-contained|standalone)\s+)*html\b",
+    re.I,
+)
+_FILE = re.compile(r"\bfiles?\b", re.I)
+_INLINE_ONLY = re.compile(
+    r"\b(?:code|markup|source)\s+only\b|\b(?:only|just)\s+(?:paste|show|give|return|output)\b"
+    r"[^.!?\n]{0,50}\b(?:html|code|markup|source)\b|\b(?:only|just)\s+(?:the\s+)?(?:code|markup|source)\b"
+    r"|\b(?:only|just)\s+paste\s+(?:it|this|that)\s+(?:here|in\s+(?:(?:the|this)\s+)?chat)\b"
+    r"|\b(?:do not|don['’]t|without)\s+(?:write|save|create|writing|saving|creating)\s+(?:any\s+)?(?:a\s+)?files?\b"
+    r"|\b(?:no\s+files?|inline\s+only|inline\s+in\s+(?:the|this)\s+chat|(?:html|code|markup|source)\s+inline)\b"
+    r"|\b(?:write|paste|show|return|output|give)\b[^.!?\n]{0,60}\b(?:html|code|markup|source)\b[^.!?\n]{0,40}"
+    r"\b(?:in\s+(?:(?:the|this)\s+)?chat|in\s+(?:your|the)\s+(?:reply|response))\b",
+    re.I,
+)
+_ARTIFACT_NOUN = r"(?:file|page|preview|animation|scene|design|visual|graphic)"
+_ARTIFACT_EDIT = re.compile(
+    r"^(?:(?:redesign|revise|rework|redraw|rewrite|rebuild|redo|retry|fix|improve|update|edit|polish|change)\s+"
+    rf"(?:(?:it|this|that)(?:\s+{_ARTIFACT_NOUN})?|the\s+{_ARTIFACT_NOUN})"
+    r"(?=$|[.!?,]|\s+(?:to|so|as|with|in|for|by|but|and|please)\b)"
+    rf"|make\s+(?:it|(?:this|that|the)\s+{_ARTIFACT_NOUN})\s+\w|try\s+again\b)",
+    re.I,
+)
 _FILE_NOUN = re.compile(
     r"\b(files?|docs?|documents?|markdown|md|readme|txt|pdf|docx|spreadsheet|csv|json|html|note\s+file|text\s+file)\b", re.I
 )
@@ -116,7 +145,7 @@ _EXT = (r"md|markdown|txt|text|pdf|docx?|odt|rtf|html?|csv|tsv|json|jsonl|ya?ml|
 _PATH = re.compile(
     r"(?<![\w:/~.-])("
     r"~/[^\s\"'`<>|,;]*|/[\w.-]+(?:/[^\s\"'`<>|,;]*)*|\.{1,2}/[^\s\"'`<>|,;]+"
-    rf"|[\w][\w-]*(?:\.[\w-]+)*\.(?:{_EXT}))(?![\w/])",
+    rf"|(?:[\w][\w.-]*/)*[\w][\w-]*(?:\.[\w-]+)*\.(?:{_EXT}))(?![\w/])",
     re.I,
 )
 _PLACE = re.compile(
@@ -170,6 +199,7 @@ class Step:
     target: Target | None = None
     done: bool = False
     written: Path | None = None  # the file a write step produced
+    html: bool = False  # the requested deliverable is an HTML page
 
     @property
     def short(self) -> str:
@@ -183,7 +213,7 @@ class Step:
             return "do it as part of the work"
         tool = _TOOL_HINT[self.kind]
         if self.target is None:
-            return f"use {tool}"
+            return "use component or write_file to save an HTML file" if self.html else f"use {tool}"
         if not self.target.is_dir:
             return f'{tool} with path "{self.target.shown}"'
         return f'{tool} in "{self.target.shown}"'
@@ -233,7 +263,40 @@ def split_steps(message: str) -> list[str]:
     return [" ".join(step.split()).rstrip(" ,;") for step in steps][:MAX_STEPS]
 
 
-def _target(text: str, kind: str, workspace_root: Path) -> Target | None:
+def inline_artifact_request(message: str) -> bool:
+    """Whether the user explicitly asked for source in the reply."""
+    return bool(_INLINE_ONLY.search(_CODE.sub(" ", message or "")))
+
+
+def _html_creation(text: str) -> bool:
+    core = _ASK.sub("", text)
+    maker = _MAKE_ARTIFACT.match(core)
+    if maker is None or inline_artifact_request(text):
+        return False
+    named = _PATH.search(core)
+    if named:
+        suffix = Path(named.group(1)).suffix.lower()
+        if suffix in _HTML_SUFFIXES:
+            return True
+        if suffix and not _HTML_FORMAT.match(core[maker.end():]):
+            return False
+    return bool(_HTML_FORMAT.search(core[maker.end():]))
+
+
+def html_artifact_request(message: str) -> bool:
+    """Whether any instruction asks for a saved HTML page."""
+    return any(_html_creation(step) for step in split_steps(message))
+
+
+def artifact_edit_request(message: str) -> bool:
+    """Whether this request refers to an existing artifact without naming its path."""
+    text = _CODE.sub(" ", message or "")
+    return not inline_artifact_request(text) and any(
+        _ARTIFACT_EDIT.match(_ASK.sub("", step)) for step in split_steps(text)
+    )
+
+
+def _target(text: str, kind: str, workspace_root: Path, *, html: bool = False) -> Target | None:
     place = _PLACE.search(text)
     folder = _xdg_dir(place.group(1)) if place else None
     for raw in _PATH.findall(text):
@@ -248,6 +311,8 @@ def _target(text: str, kind: str, workspace_root: Path) -> Target | None:
             path = (folder or workspace_root) / raw
         path = Path(os.path.normpath(path))
         is_dir = raw.endswith("/") or path.is_dir() or (not path.suffix and kind == "write")
+        if html and not is_dir and path.suffix.lower() not in _HTML_SUFFIXES:
+            continue
         return _checked(path, is_dir, workspace_root)
     if folder is not None:
         return _checked(Path(os.path.normpath(folder)), True, workspace_root)
@@ -279,7 +344,12 @@ def _checked(path: Path, is_dir: bool, workspace_root: Path) -> Target | None:
 
 def _kind(text: str, has_path: bool) -> str:
     core = _ASK.sub("", text)
-    if _WRITE_VERB.search(core) and (has_path or _FILE_NOUN.search(core) or _PLACE.search(core)):
+    if _MAKE_ARTIFACT.match(core) and inline_artifact_request(core):
+        return "answer"
+    if _html_creation(text):
+        return "write"
+    if (_WRITE_VERB.search(core) and not (_QUESTION.match(core) or _ANSWER_VERB.match(core))
+            and (has_path or _FILE_NOUN.search(core) or _PLACE.search(core))):
         return "write"
     if _WANT.search(core) and _PLACE.search(core) and not _READ_VERB.match(core):  # "I want a doc on my desktop"
         return "write"
@@ -462,7 +532,8 @@ def build(message: str, workspace_root: Path | str) -> TurnPlan | None:
     for text in split_steps(message):
         has_path = bool(_PATH.search(text)) or bool(_PLACE.search(text))
         kind = _kind(text, has_path)
-        target = _target(text, kind, root) if kind in ("write", "read") else None
+        html = kind == "write" and _html_creation(text)
+        target = _target(text, kind, root, html=html) if kind in ("write", "read") else None
         if steps and kind == "write" and steps[-1].kind == "write" and (
             target is None or steps[-1].target is None
         ) and re.match(r"^(?:save|put|store|place|export)\b", text, re.I):
@@ -470,12 +541,24 @@ def build(message: str, workspace_root: Path | str) -> TurnPlan | None:
             previous = steps[-1]
             previous.text = f"{previous.text}, {text}"
             previous.target = previous.target or target
+            previous.html |= html
             continue
-        steps.append(Step(len(steps) + 1, text, kind, target))
+        steps.append(Step(len(steps) + 1, text, kind, target, html=html))
     if not steps:
         return None
     plan = TurnPlan(steps, root)
     return plan if plan.worth_tracking else None
+
+
+def artifact_revision(message: str, workspace_root: Path | str, path: str) -> TurnPlan | None:
+    """Track an explicit edit to a confirmed existing HTML artifact in this workspace."""
+    if not artifact_edit_request(message) or _PATH.search(message) or _PLACE.search(message):
+        return None
+    root = Path(workspace_root).resolve()
+    target = _checked(root / path, False, root)
+    if target is None or target.outside or target.path.suffix.lower() not in _HTML_SUFFIXES or not target.path.is_file():
+        return None
+    return TurnPlan([Step(1, _strip(message), "write", target, html=True)], root)
 
 
 @dataclass
@@ -488,7 +571,9 @@ class TurnPlan:
     @property
     def worth_tracking(self) -> bool:
         tracked = [s for s in self.steps if s.kind not in ("answer", "other")]
-        return bool(tracked) and (len(self.steps) > 1 or any(s.target is not None for s in tracked))
+        return bool(tracked) and (len(self.steps) > 1 or any(
+            s.target is not None or s.html or (s.kind == "write" and _FILE.search(s.text)) for s in tracked
+        ))
 
     @property
     def outside_targets(self) -> list[Target]:
@@ -500,13 +585,17 @@ class TurnPlan:
         return all(s.kind != "other" for s in self.steps)
 
     def remaining(self) -> list[Step]:
-        return [s for s in self.steps if s.kind not in ("answer", "other") and not s.done]
+        return [s for s in self.steps if s.kind not in ("answer", "other") and not self._done(s)]
+
+    @staticmethod
+    def _done(step: Step) -> bool:
+        return step.done and (step.kind != "write" or not _write_problem(step, step.written))
 
     # --- prompt ----------------------------------------------------------------
 
     def note(self) -> str:
         """Steps for the per-turn context note ('' when the message says it plainly)."""
-        if len(self.steps) < 2 and not self.outside_targets:
+        if len(self.steps) < 2 and not self.outside_targets and not (self.steps and self.steps[0].html):
             return ""
         lines = [f"This request has {len(self.steps)} steps. Do them in order, then answer the user:"
                  if len(self.steps) > 1 else "To do, then answer the user:"]
@@ -569,9 +658,16 @@ class TurnPlan:
     # --- progress --------------------------------------------------------------
 
     def observe(self, name: str, args: dict[str, Any], ok: bool, written: Path | None = None) -> bool:
-        """Tick off the first open step this successful call completes. True if one was."""
+        """Update a step from a tool result. A written path means the tool changed the file."""
         if not ok:
-            return False
+            if written is None or name not in WRITE_TOOLS:
+                return False
+            reopened = False
+            for step in self.steps:
+                if step.kind == "write" and step.written == written and step.done:
+                    step.done = False
+                    reopened = True
+            return reopened
         kind = ("web" if name in WEB_TOOLS else "write" if name in WRITE_TOOLS
                 else "run" if name in RUN_TOOLS else "read" if name in READ_TOOLS else None)
         if kind is None:
@@ -579,9 +675,9 @@ class TurnPlan:
         if written is not None:
             self._written[written] = self._written.get(written, 0) + 1
         for step in self.steps:
-            if step.done or step.kind != kind:
+            if step.kind != kind or self._done(step):
                 continue
-            if kind == "write" and step.target is not None and not _delivers(step.target, written):
+            if kind == "write" and _write_problem(step, written):
                 continue
             step.done = True
             step.written = written if kind == "write" else None
@@ -593,7 +689,7 @@ class TurnPlan:
         left = self.remaining()
         if left:
             following = left[0]
-            done = sum(step.done for step in self.steps)
+            done = sum(self._done(step) for step in self.steps)
             return (f"[Kiwibro plan: {done} of {len(self.steps)} steps done. "
                     f"Next: {following.index}. {following.short} → {following.hint()}]")
         # Only what the reply has not covered yet: asking again for an answer already given
@@ -613,7 +709,7 @@ class TurnPlan:
         return " ".join(parts)
 
     def statuses(self) -> list[dict[str, Any]]:
-        return [{"n": s.index, "text": s.short, "kind": s.kind, "done": s.done,
+        return [{"n": s.index, "text": s.short, "kind": s.kind, "done": self._done(s),
                  **({"target": s.target.shown} if s.target is not None else {})} for s in self.steps]
 
     # --- verification ----------------------------------------------------------
@@ -633,11 +729,8 @@ class TurnPlan:
                 continue
             elif not step.done:
                 problems.append((step, "not done yet"))
-            elif step.kind == "write" and step.written is not None:
-                if not step.written.is_file():
-                    problems.append((step, f"{config.display_path(str(step.written))} does not exist"))
-                elif step.written.stat().st_size < (MIN_DOC_BYTES if _DOC_NOUN.search(step.text) else 1):
-                    problems.append((step, f"{config.display_path(str(step.written))} is (almost) empty"))
+            elif step.kind == "write" and (problem := _write_problem(step, step.written)):
+                problems.append((step, problem))
         return problems
 
     def followup(self, reply_text: str) -> str:
@@ -721,12 +814,27 @@ def repeated(terms: frozenset[str], earlier: list[tuple[frozenset[str], str]]) -
     return None
 
 
-def _delivers(target: Target, written: Path | None) -> bool:
-    if written is None:
-        return False
+def _delivers(target: Target, written: Path) -> bool:
     if target.covers(written):
         return True
-    return not target.outside and not target.is_dir and written.name == target.path.name
+    return not target.outside and not target.is_dir and "/" not in target.shown and written.name == target.path.name
+
+
+def _write_problem(step: Step, path: Path | None) -> str:
+    if path is None or (step.target is not None and not (
+        step.target.covers(path) if step.html else _delivers(step.target, path)
+    )):
+        return "the requested file was not written"
+    if step.html and path.suffix.lower() not in _HTML_SUFFIXES:
+        return "the requested HTML file was not written"
+    shown = config.display_path(str(path))
+    try:
+        if path.is_file():
+            minimum = MIN_DOC_BYTES if _DOC_NOUN.search(step.text) else 1
+            return f"{shown} is (almost) empty" if path.stat().st_size < minimum else ""
+    except OSError:
+        pass
+    return f"{shown} could not be verified"
 
 
 def _topic(text: str, limit: int = 4) -> list[str]:

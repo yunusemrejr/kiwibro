@@ -668,6 +668,7 @@ def test_a_supported_scene_uses_the_requested_file_name(tmp_path: Path):
     assert values == {
         "filename": "dance.htm", "title": "Penguin dancing", "scene": "penguin dances\nrepeat", "sky": "purple"
     }
+    assert components.requested_scene_filename("Create an animated penguin in dance.htm") == "dance.htm"
     output = components.use("web/scene-3d", values, workspace=ws)
     assert "dance.htm" in output
     assert "penguin dances\nrepeat" in (ws.root / "dance.htm").read_text(encoding="utf-8")
@@ -679,10 +680,29 @@ def test_a_supported_scene_uses_the_requested_file_name(tmp_path: Path):
 
 
 @pytest.mark.parametrize("message", [
+    "create an animated html kiwi that dances",
+    "create an animated kiwi for me in html",
+    "Create an HTML page of a dancing kiwi",
+])
+def test_unnamed_html_animation_routes_to_the_requested_actor(message):
+    values = components.scene_request(message)
+    assert values == {"title": "Kiwi dancing", "scene": "kiwi dances\nrepeat", "filename": "kiwi-dancing.html"}
+    assert components.requested_scene_filename(message) is None
+    kit = components.default_library().get("web/scene-3d")
+    assert components.suggest(message) == kit
+    assert components.called_for(kit, message)
+
+
+@pytest.mark.parametrize("message", [
     "Make a 3D animation of a fox walking to a house with sound.",
     "Make an offline page with a kiwi dancing.",
+    "Make an animated kiwi that dances in an offline HTML file.",
     "Create a hand-drawn animation of a bird flying to a tree.",
+    "Create an animated kiwi fruit for me in HTML.",
+    "Create a 2D animated HTML kiwi that dances.",
+    "Create an animated kiwi that dances in HTML with CSS only.",
     "Make a 3D animation of a toy walking to a custom shader.",
+    "Create an HTML page with a kiwi bird.",
     "Create ../scene.html of a bird flying to a tree.",
 ])
 def test_other_scene_requests_are_left_to_the_build_turn(message):

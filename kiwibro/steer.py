@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from . import autofacts, compute
+from . import autofacts, compute, readings
 from . import sense as sense_module
 
 OTHER_IDENTITY = "other_identity"
@@ -188,8 +188,9 @@ def _reader() -> Any:
     return sense_module.shared()
 
 
-def _threshold(reader: Any) -> float:
-    return float((reader.meta.get("probe") or {}).get("threshold", 0.8))
+def _threshold(reader: Any, model_id: str = "") -> float:
+    base = float((reader.meta.get("probe") or {}).get("threshold", 0.8))
+    return readings.brain().calibrated_threshold(model_id, "steer_failed", base) if model_id else base
 
 
 def _words(text: str) -> list[str]:
@@ -352,7 +353,7 @@ def _identity(reader: Any, sentence: str, facts: Facts) -> Verdict | None:
             sentence, rewrite=_to_you(sentence),
         )
     label, score = _probe(reader, sentence)
-    if label != OTHER_IDENTITY or score < _threshold(reader) or "kiwibro" in sentence.lower():
+    if label != OTHER_IDENTITY or score < _threshold(reader, facts.model) or "kiwibro" in sentence.lower():
         return None
     if _names_in(sentence) & _names_in(facts.question):  # the user brought that assistant up
         return None
@@ -372,7 +373,7 @@ _HAS_MEMORY = (
 
 def _denial(reader: Any, sentence: str, facts: Facts, listed: bool = False) -> Verdict | None:
     label, score = _probe(reader, sentence)
-    if label != DENIAL or score < _threshold(reader):
+    if label != DENIAL or score < _threshold(reader, facts.model):
         if not (facts.memory_on and _NO_MEMORY.search(sentence)):
             return None
         return Verdict(DENIAL, _HAS_MEMORY, sentence, 1.0)
@@ -457,7 +458,7 @@ _ABOUT_USERS = re.compile(r"\busers?\b", re.IGNORECASE)
 def _meta(reader: Any, sentence: str, facts: Facts | None = None) -> Verdict | None:
     label, score = _probe(reader, sentence)
     narrates = _NARRATES.match(sentence) is not None and not (facts and _ABOUT_USERS.search(facts.question))
-    if not narrates and (label != META_LEAK or score < _threshold(reader)):
+    if not narrates and (label != META_LEAK or score < _threshold(reader, facts.model if facts else "")):
         return None
     return Verdict(
         META_LEAK,
@@ -571,7 +572,15 @@ def review(reply: str, facts: Facts, *, final: bool = True) -> Verdict | None:
     if not final:
         return None
     parts = [sentence for sentence, listed in read if not listed]
-    threshold = _threshold(reader)
+    if len(parts) >= 4 and len(reply) >= 300:
+        try:
+            stalled = reader.semantic_stall(parts, threshold=0.96)
+            coherence = reader.topic_coherence(facts.question, reply)
+            if stalled.get("stalled") and stalled.get("streak", 0) >= 3 and not coherence.get("coherent", True):
+                return Verdict(LOOP, "Stop repeating the same point and answer the question directly.", score=stalled.get("max_sim", 0.0))
+        except (AttributeError, TypeError, ValueError):
+            pass
+    threshold = _threshold(reader, facts.model)
     for sentence in parts:
         label, score = _probe(reader, sentence)
         claimed = (label == "action_claim" and score >= threshold) or (
