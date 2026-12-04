@@ -181,3 +181,29 @@ Limits of this check:
 - Kiwi Sense ran on its Python twin on the server. The WebAssembly core is covered in CI
   and runs in the browser.
 - The 4B and larger models were not re-run for this version.
+
+### Native Kiwi Mind replay, 2 December 2026
+
+The native pack (Gemma 4 E4B, Q4_K_M, CPU, one slot) was replayed through an isolated
+instance with `scripts/replay.py`, before and after the prompt-reuse, scheduling and
+dictated-sum changes. The laptop was under heavy load from other work, so the prompt share
+that was reused is the figure to compare, not the seconds.
+
+| Turn | Before | After |
+|---|---|---|
+| "create quiet.py with only the line `x = 41 + 1`, run it, what did it print?" | said it printed "41 + 1 = 42" | said it printed nothing |
+| working turn after "hi" | 0 % of the prompt reused, 112 s to the first word | 97 % reused |
+| "I'm Selin, I work as a nurse in Izmir and my dog is named Zeytin" | 121.7 s | 24.6 s |
+| "schedule a prompt in 4 minutes: reply with the single word kiwi" | no such tool | `schedule` called; the run came on time and wrote "kiwi" into the same chat |
+| "list my scheduled prompts" | no such tool | listed the entry |
+
+Open after this replay:
+
+- Asked for a script that prints the primes below 30, the model wrote one that printed even
+  numbers. That is the model's own mistake and needs a training run.
+- "I'm Selin" and "in Izmir" were not remembered. The job and the dog's name were, by the
+  pattern rules; the memory expert ran and added nothing.
+- After a turn in which `auto` chose thinking, the next turn with tools switches it off and
+  reads the prompt once more.
+- `tests/test_mind_engine.py` and `tests/test_mind_scoped.py` start Node with a 300 s limit
+  and can time out on a loaded machine; they pass when run alone.

@@ -258,6 +258,8 @@ def bootstrap() -> Response:
     svc = services()
     settings = svc.settings_provider()
     ok, models, error = svc.llm.models_status()
+    mind = _mind(svc)
+    can_prepare = (ok and bool(models)) or (mind is not None and mind.native_mode and mind.usable())
     payload: dict[str, Any] = {
         "health": {
             "ok": True,
@@ -268,7 +270,7 @@ def bootstrap() -> Response:
         "settings": public_settings(settings),
         "models": models if ok else [],
         "current_model": _current_model(models) if ok else settings.get("model"),
-        "readiness": _prepare_model(svc) if ok and models else svc.agent.readiness.status(),
+        "readiness": _prepare_model(svc) if can_prepare else svc.agent.readiness.status(),
         "conversations": [_conversation_list_item(c) for c in svc.db.list_conversations()],
         "memories_count": svc.db.count_memories(),
         "notes_count": svc.db.count_notes(),
@@ -358,7 +360,7 @@ def _mind_download_pack() -> Any:
         raise ApiError("not_found", "Kiwi Mind is not part of this build.", 404)
     pack = mind.download_pack(request.args.get("target", "primary"))
     if pack is None:
-        raise ApiError("invalid_target", "Choose primary, legacy, or memory.")
+        raise ApiError("invalid_target", "Unknown Kiwi Mind download target.")
     return pack
 
 
@@ -1232,6 +1234,50 @@ def modify_tasks_route() -> Response:
     code = 200 if res.get("ok", True) else 400
     return jsonify(res), code
 
+
+
+# --- schedules --------------------------------------------------------------
+
+
+@bp.get("/api/schedules")
+def list_schedules() -> Response:
+    from .schedule import ScheduleStorageError
+
+    try:
+        return jsonify({"schedules": services().schedules.list()})
+    except ScheduleStorageError as exc:
+        raise ApiError("schedule_storage", str(exc), 500) from None
+
+
+@bp.delete("/api/schedules/<schedule_id>")
+def delete_schedule(schedule_id: str) -> Response:
+    from .schedule import ScheduleStorageError
+
+    try:
+        removed = services().schedules.remove(schedule_id)
+    except ScheduleStorageError as exc:
+        raise ApiError("schedule_storage", str(exc), 500) from None
+    if not removed:
+        raise ApiError("not_found", "Schedule not found.", 404)
+    return jsonify({"ok": True})
+
+
+@bp.patch("/api/schedules/<schedule_id>")
+def patch_schedule(schedule_id: str) -> Response:
+    from .schedule import ScheduleStorageError, local_now
+
+    data = _json_body()
+    if set(data) != {"enabled"} or type(data["enabled"]) is not bool:
+        raise ApiError("bad_request", "Send an enabled boolean.", 400)
+    try:
+        entry = services().schedules.set_enabled(schedule_id, data["enabled"], local_now())
+    except ScheduleStorageError as exc:
+        raise ApiError("schedule_storage", str(exc), 500) from None
+    except ValueError as exc:
+        raise ApiError("schedule_finished", str(exc), 409) from None
+    if entry is None:
+        raise ApiError("not_found", "Schedule not found.", 404)
+    return jsonify({"schedule": entry})
 
 
 # --- static shell -----------------------------------------------------------

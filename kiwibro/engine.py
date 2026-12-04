@@ -39,6 +39,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from urllib.parse import urlsplit
 
 import requests
 
@@ -53,6 +54,7 @@ LMSTUDIO_ROOTS = ("~/.lmstudio", "~/.var/app/ai.lmstudio.lm-studio/.lmstudio")
 EXTRA_MODEL_DIRS = ("~/.cache/lm-studio/models", "~/.cache/llama.cpp")
 # Where a model file lives: only Kiwibro's own can be deleted from the app.
 SOURCE_OWN, SOURCE_FOLDER, SOURCE_LMSTUDIO, SOURCE_SHARED = "kiwibro", "folder", "lmstudio", "shared"
+SOURCE_MIND = "kiwimind"
 SOURCE_LABELS = {
     SOURCE_OWN: "Kiwibro", SOURCE_FOLDER: "Your folder", SOURCE_LMSTUDIO: "LM Studio", SOURCE_SHARED: "This computer",
 }
@@ -73,6 +75,12 @@ CTX_CHECKPOINTS = 8
 # next one: an idle Kiwibro holds no model memory (KIWIBRO_IDLE_SLEEP_S; 0 = never).
 IDLE_SLEEP_S = 1800
 SPEC_TYPE = "ngram-mod"
+NATIVE_CPU_DRAFT = (
+    ("--spec-ngram-mod-n-match", "24"), ("--spec-ngram-mod-n-min", "48"), ("--spec-ngram-mod-n-max", "64"),
+)
+NATIVE_MTP_FLAGS = frozenset({
+    "--device", "--spec-type", "--spec-draft-model", "--spec-draft-n-max", "--spec-draft-ngl", "--spec-draft-device",
+})
 UNSUPPORTED_KEYS = frozenset({"ttl", "draft_model"})  # knobs llama.cpp has no use for
 _SHARD = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 _QUANT = re.compile(r"(?:^|[-_.])((?:I?Q\d(?:_[A-Z0-9]+)*)|F16|BF16|F32|MXFP4)(?:$|[-_.])", re.IGNORECASE)
@@ -83,6 +91,17 @@ class EngineError(Exception):
     """A calm, user-facing reason the engine cannot serve a request."""
 
 
+def loopback_request(method: str, url: str, **kwargs: Any) -> requests.Response:
+    """Talk to a managed model directly, independent of external proxy and auth settings."""
+    destination = urlsplit(url)
+    if (destination.scheme != "http" or destination.hostname not in ("127.0.0.1", "::1")
+            or destination.username is not None):
+        raise requests.exceptions.InvalidURL("The managed model must use a literal loopback address.")
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.request(method, url, allow_redirects=False, **kwargs)
+
+
 NO_RUNTIME = "Kiwibro's engine is not installed yet. Open Models and choose Install engine."
 
 
@@ -90,7 +109,20 @@ class _Crashed(EngineError):
     """The runtime exited before serving: the next runtime may still work."""
 
 
+class _PackDraftCrashed(_Crashed):
+    """The runtime could not start with the pack's generic draft."""
+
+
 # --- discovery: models ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PackDraft:
+    path: str
+    type: str
+    n_max: int
+    p_min: float | None
+    with_vision: bool
 
 
 @dataclass
@@ -112,6 +144,19 @@ class LocalModel:
     projector: str | None = None
     aliases: tuple[str, ...] = ()
     source: str = SOURCE_FOLDER
+    pack_adapters: tuple[adapters_mod.Adapter, ...] = ()
+    pack_mtp: str | None = None
+    pack_draft: PackDraft | None = None
+    pack_draft_reason: str | None = None
+
+    def draft_status(self, *, active: bool = False, reason: str | None = None) -> dict[str, Any] | None:
+        if self.pack_draft is None and self.pack_draft_reason is None:
+            return None
+        return {
+            "type": self.pack_draft.type if self.pack_draft else None,
+            "active": active,
+            "reason": None if active else self.pack_draft_reason or reason or "Kiwi Mind is not running.",
+        }
 
     @property
     def deletable(self) -> bool:
@@ -623,10 +668,11 @@ class Server:
     threads: int
     log_path: str
     gpu: str = ""  # the GPU it offloads to ("" on the CPU)
-    adapters: tuple[Any, ...] = ()  # LoRA adapters loaded with it, in --lora order (request ids)
+    adapters: tuple[Any, ...] = ()  # LoRA adapters in launch order (request ids)
     started_at: float = field(default_factory=time.time)
     last_used: float = field(default_factory=time.monotonic)
     in_flight: int = 0
+    draft: dict[str, Any] | None = None
 
     @property
     def url(self) -> str:
@@ -664,8 +710,48 @@ def _runtime_env(runtime: Runtime) -> dict[str, str]:
     return env
 
 
-def lora_capable(flags: frozenset[str]) -> bool:
+def _can_load_loras(flags: frozenset[str], model: LocalModel, adapters: tuple[Any, ...]) -> bool:
+    if not adapters or model.embeddings:
+        return False
+    if model.source == SOURCE_MIND:
+        # The scaled argument splits the decoded CSV field at every colon.
+        return "--lora-scaled" in flags and all(":" not in adapter.path for adapter in adapters)
     return not flags or {"--lora", "--lora-init-without-apply"} <= flags
+
+
+def _native_mtp_eligible(
+    runtime: Runtime, flags: frozenset[str], model: LocalModel, *, parallel: int, speculative: bool,
+    adapters: tuple[Any, ...],
+) -> bool:
+    """Check the packed E4B draft profile before deciding its placement."""
+    return (
+        speculative and bool(model.pack_mtp) and model.source == SOURCE_MIND and model.arch == "gemma4"
+        and not model.embeddings and parallel == 1 and runtime.own and runtime.version == "b12443"
+        and NATIVE_MTP_FLAGS <= flags
+        and (not model.projector or {"--mmproj", "--no-mmproj-offload"} <= flags)
+        # Server-side MTP cannot opt out on individual requests that activate a LoRA.
+        and all(adapter.scale == 0 for adapter in adapters)
+    )
+
+
+def _draft_skip_reason(
+    model: LocalModel, flags: frozenset[str], *, speculative: bool, on_cpu: bool,
+) -> str | None:
+    draft = model.pack_draft
+    if draft is None or model.source != SOURCE_MIND or model.embeddings or model.pack_mtp:
+        return "This model cannot use a native draft."
+    if model.projector and (not flags or "--mmproj" in flags) and not draft.with_vision:
+        return "The native draft does not support the loaded vision projector."
+    required = {"--spec-type", "--spec-draft-model", "--spec-draft-n-max", "--spec-draft-ngl", "--flash-attn"}
+    if on_cpu:
+        required.add("--spec-draft-device")
+    if draft.p_min is not None:
+        required.add("--spec-draft-p-min")
+    if flags and not required <= flags:
+        return "This llama.cpp runtime lacks the required native draft options."
+    if not speculative:
+        return "Speculative decoding was disabled for this launch."
+    return None
 
 
 def idle_sleep_seconds() -> int:
@@ -702,11 +788,19 @@ def server_args(
         args += ["--sleep-idle-seconds", str(idle_sleep_s)]
     if model.embeddings:
         return args + ["--embeddings", "--parallel", "1"]
-    if adapters and lora_capable(flags):
-        # Loaded at scale 0; each request then says which one is on (adapters.py).
-        for adapter in adapters:
-            args += ["--lora", adapter.path]
-        args.append("--lora-init-without-apply")
+    load_loras = _can_load_loras(flags, model, adapters)
+    if load_loras:
+        if model.source == SOURCE_MIND:
+            # Requests without a lora field use the server's global scales.
+            for adapter in adapters:
+                path_scale = f"{adapter.path}:0"
+                if ',' in path_scale or '"' in path_scale:
+                    path_scale = '"' + path_scale.replace('"', '""') + '"'
+                args += ["--lora-scaled", path_scale]
+        else:
+            for adapter in adapters:
+                args += ["--lora", adapter.path]
+            args.append("--lora-init-without-apply")
     args += ["--parallel", str(parallel)]
     if has("--kv-unified") and parallel > 1:
         args.append("--kv-unified")  # one KV pool: a long chat may use most of the window
@@ -714,8 +808,8 @@ def server_args(
         args.append("--jinja")  # the model's own template: tool calls and the thinking switch
     if has("--flash-attn"):
         args += ["--flash-attn", "auto"]
-    if has("--reasoning-format"):
-        args += ["--reasoning-format", "deepseek"]  # thinking arrives as reasoning_content
+    if has("--reasoning-format") and model.source != SOURCE_MIND:
+        args += ["--reasoning-format", "deepseek"]  # managed models use template auto-detection
     if has("--cache-reuse"):
         args += ["--cache-reuse", str(CACHE_REUSE_CHUNK)]
     if cache_ram_mb is not None and has("--cache-ram"):
@@ -735,10 +829,40 @@ def server_args(
         args.append("--metrics")
     if model.projector and has("--mmproj"):
         args += ["--mmproj", model.projector]
-    elif speculative and has("--spec-type"):
+    on_cpu = offload is False or (offload is None and runtime.kind == "cpu")
+    if on_cpu and model.pack_mtp and _native_mtp_eligible(
+        runtime, flags, model, parallel=parallel, speculative=speculative, adapters=adapters if load_loras else (),
+    ):
+        args += ["--spec-type", "draft-mtp", "--spec-draft-model", model.pack_mtp,
+                 "--spec-draft-n-max", "2", "--spec-draft-ngl", "0", "--spec-draft-device", "none"]
+        if model.projector:
+            args.append("--no-mmproj-offload")
+        return args
+
+    draft = model.pack_draft
+    if draft is not None and _draft_skip_reason(model, flags, speculative=speculative, on_cpu=on_cpu) is None:
+        args += ["--spec-type", f"draft-{draft.type}", "--spec-draft-model", draft.path,
+                 "--spec-draft-n-max", str(draft.n_max)]
+        if draft.p_min is not None:
+            args += ["--spec-draft-p-min", str(draft.p_min)]
+        args += ["--spec-draft-ngl", "0" if on_cpu else "999"]
+        if on_cpu:
+            args += ["--spec-draft-device", "none"]
+        return args
+
+    native_cpu_draft = (
+        os.environ.get("KIWIMIND_CPU_DRAFT") == "1"
+        and model.source == SOURCE_MIND and model.arch == "gemma4" and not offload
+        and runtime.own and runtime.version == "b12443"
+        and all(flag in flags for flag, _ in NATIVE_CPU_DRAFT)
+    )
+    if speculative and has("--spec-type") and (not model.projector or native_cpu_draft):
         # Drafts from n-grams already in the context: no draft model, idle on free text,
         # and ~45% faster decode when a reply repeats what it read (files, code edits).
         args += ["--spec-type", SPEC_TYPE]
+        if native_cpu_draft:
+            for flag, value in NATIVE_CPU_DRAFT:
+                args += [flag, value]
     return args
 
 
@@ -748,8 +872,12 @@ def server_args(
 class DirectEngine:
     """Runs one llama-server child per loaded model; thread-safe."""
 
-    def __init__(self, settings_provider: Callable[[], dict[str, Any]], data_dir: str | Path | None = None) -> None:
+    def __init__(
+        self, settings_provider: Callable[[], dict[str, Any]], data_dir: str | Path | None = None, *,
+        managed: dict[str, Callable[[], LocalModel | None]] | None = None,
+    ) -> None:
         self._settings = settings_provider
+        self._managed = dict(managed or {})
         self._data_dir = Path(data_dir).expanduser() if data_dir else None
         self.api_key = secrets.token_urlsafe(24)
         self._scanner = ModelScanner()
@@ -758,6 +886,7 @@ class DirectEngine:
         self._scan_key: tuple[Any, ...] = ()
         self._servers: dict[str, Server] = {}
         self._starting: dict[str, threading.Event] = {}
+        self._unavailable_gpu: set[str] = set()
         self._flags: dict[str, frozenset[str]] = {}
         self._lock = threading.RLock()
         self._last_error: str | None = None
@@ -810,6 +939,8 @@ class DirectEngine:
         """The adapters that fit ``model`` (same architecture and base), at most MAX_ADAPTERS."""
         if model.embeddings or model.id in self._bad_adapters:
             return ()
+        if model.id in self._managed:
+            return model.pack_adapters
         fit = [a for a in self.adapters() if adapters_mod.fits(a, model.arch, model.name, model.id, model.repo)]
         return tuple(fit[:adapters_mod.MAX_ADAPTERS])
 
@@ -866,6 +997,8 @@ class DirectEngine:
         if not model_id:
             return None
         wanted = str(model_id).strip().lower()
+        if wanted in self._managed:
+            return self._managed[wanted]()
         models = self.models()
         for model in models:
             if model.id == wanted:
@@ -986,7 +1119,10 @@ class DirectEngine:
             with self._lock:
                 server = self._servers.get(model.id)
                 wanted_ctx = self._window(model, context_length or (server.context_length if server else None))
-                wanted_par = 1 if model.embeddings else int(parallel or (server.parallel if server else DEFAULT_PARALLEL))
+                # The managed laptop pack budgets one full context for its
+                # active turn. More slots divide that window or add cache pressure.
+                default_parallel = 1 if model.id in self._managed else DEFAULT_PARALLEL
+                wanted_par = 1 if model.embeddings else int(parallel or (server.parallel if server else default_parallel))
                 if server and server.alive() and (context_length is None or server.context_length == wanted_ctx) \
                         and (parallel is None or server.parallel == wanted_par):
                     return server
@@ -1036,6 +1172,7 @@ class DirectEngine:
             raise EngineError(NO_RUNTIME)
         self._make_room(model)
         last: EngineError | None = None
+        draft_failed = False
         attempts = [(runtime, spec) for runtime in runtimes[:RUNTIME_TRIES] for spec in (True, False)]
         loras = self.adapters_for(model)
         if loras:  # an adapter that does not fit must never keep the model from starting
@@ -1052,10 +1189,15 @@ class DirectEngine:
                 log.info("direct engine: %s could not run %s%s: %s", runtime.label, model.id,
                          "" if speculative else " (no speculative decoding)", exc)
                 last = exc
+                draft_failed |= isinstance(exc, _PackDraftCrashed)
                 continue
             except EngineError as exc:
                 last = exc
+                if loras and model.id in self._managed:
+                    continue  # optional managed adapter: retry the verified trunk alone
                 break
+            if draft_failed and server.draft and not server.draft["active"]:
+                server.draft = model.draft_status(reason="llama.cpp could not start with the native draft.")
             with self._lock:
                 self._servers[model.id] = server
             self._last_error = None
@@ -1069,17 +1211,33 @@ class DirectEngine:
     ) -> Server:
         if runtime.path not in self._flags:
             self._flags[runtime.path] = _flags_of(runtime)
-        threads = int(self._settings().get("direct_threads") or 0) or physical_cores()
+        settings = self._settings()
+        threads = int(settings.get("direct_threads") or 0) or physical_cores()
         port = _free_port()
         devices = gpu_devices(runtime)
-        offload = self._gpu_on() if devices else None
+        gpu_mode = settings.get("direct_gpu", "auto")
+        offload = gpu_mode != "off" and model.id not in self._unavailable_gpu if devices else None
+        flags = self._flags[runtime.path]
+        if not _can_load_loras(flags, model, loras):
+            loras = ()
+        # Keep E4B on its measured CPU draft profile on the tested single-GPU Ryzen laptop.
+        if (offload and gpu_mode == "auto" and runtime.kind == "vulkan" and len(devices) == 1
+                and (devices[0].id, devices[0].name) == ("Vulkan0", "AMD Radeon Graphics (RADV RENOIR)")
+                and _native_mtp_eligible(runtime, flags, model, parallel=parallel, speculative=speculative,
+                                         adapters=loras)):
+            log.info("direct engine: choosing CPU drafting for %s on RADV Renoir", model.id)
+            offload = False
         args = server_args(
-            runtime, self._flags[runtime.path], model, port=port, api_key=self.api_key,
+            runtime, flags, model, port=port, api_key=self.api_key,
             context_length=context_length, parallel=parallel, threads=threads, cache_ram_mb=self._cache_ram_mb(),
             speculative=speculative, offload=offload, adapters=loras, idle_sleep_s=idle_sleep_seconds(),
         )
-        if not lora_capable(self._flags[runtime.path]):
-            loras = ()
+        draft_active = model.pack_draft is not None and not model.pack_mtp and "--spec-draft-model" in args
+        draft_reason = None
+        if model.pack_draft is not None and not draft_active:
+            on_cpu = offload is False or (offload is None and runtime.kind == "cpu")
+            draft_reason = _draft_skip_reason(model, flags, speculative=speculative, on_cpu=on_cpu)
+        draft_status = model.draft_status(active=draft_active, reason=draft_reason)
         log_path = self._log_path(model)
         gpu = devices[0].name if offload else ""
         log.info("direct engine: starting %s (%s, ctx %d, %d slots, %d threads%s)",
@@ -1099,13 +1257,19 @@ class DirectEngine:
         try:
             process = _SPAWNER.run(spawn)
         except OSError as exc:
-            raise _Crashed(f"Could not start llama.cpp: {exc}") from exc
-        server = Server(model, runtime, process, port, context_length, parallel, threads, log_path, gpu, tuple(loras))
+            crash = _PackDraftCrashed if draft_active else _Crashed
+            raise crash(f"Could not start llama.cpp: {exc}") from exc
+        server = Server(model, runtime, process, port, context_length, parallel, threads, log_path, gpu, tuple(loras),
+                        draft=draft_status)
         self._write_pid(server)
         try:
             self._wait_ready(server)
-        except EngineError:
+        except EngineError as exc:
             self._kill(server)
+            if draft_active:
+                raise _PackDraftCrashed(str(exc)) from exc
+            if "--spec-draft-model" in args and not isinstance(exc, _Crashed):
+                raise _Crashed(str(exc)) from exc  # retry this runtime with the trunk alone
             raise
         log.info("direct engine: %s ready on port %d in %.1fs", model.id, port, time.time() - server.started_at)
         return server
@@ -1117,7 +1281,7 @@ class DirectEngine:
             if not server.alive():
                 raise _Crashed(f"llama.cpp stopped while loading {server.model.id}: {self._log_tail(server)}")
             try:
-                response = requests.get(f"{server.url}/health", timeout=2, headers=headers)
+                response = loopback_request("GET", f"{server.url}/health", timeout=2, headers=headers)
                 if response.status_code == 200:
                     return
             except requests.RequestException:
@@ -1147,6 +1311,28 @@ class DirectEngine:
         """Stop a model's server; False when it is not running or still answering a request."""
         model = self.find(model_id)
         return self._stop(model.id if model else str(model_id), only_idle=True)
+
+    def fallback_managed_gpu(self, model_id: str, failed_url: str) -> bool:
+        """Release a lost device before the managed model can start on CPU."""
+        with self._lock:
+            server = self._servers.get(model_id)
+            if (
+                model_id not in self._managed or model_id in self._starting
+                or server is None or not server.gpu or server.url != failed_url
+            ):
+                return False
+            stopped = threading.Event()
+            self._starting[model_id] = stopped
+            self._unavailable_gpu.add(model_id)
+            del self._servers[model_id]
+        try:
+            self._kill(server)
+        finally:
+            with self._lock:
+                del self._starting[model_id]
+                stopped.set()
+        log.warning("direct engine: graphics device lost for %s, using CPU for this session", model_id)
+        return True
 
     def stop_idle(self, min_idle_s: float) -> int:
         """Stop every server that answers nothing and was last used at least ``min_idle_s`` ago."""

@@ -10,7 +10,8 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Callable
 
 import pytest
 
@@ -236,11 +237,12 @@ def collect_sse(response: Any, timeout: float = 15.0) -> tuple[list[tuple[str, d
 class SSEStream:
     """Consume an SSE response on a background thread so tests can act mid-stream."""
 
-    def __init__(self, response: Any) -> None:
+    def __init__(self, response: Any, on_frame: Callable[[str, dict[str, Any]], None] | None = None) -> None:
         self.events: list[tuple[str, dict[str, Any]]] = []
         self.raw = ""
         self.done = threading.Event()
         self._lock = threading.Lock()
+        self._on_frame = on_frame
         self.thread = threading.Thread(target=self._run, args=(response,), daemon=True)
 
     def start(self) -> "SSEStream":
@@ -260,6 +262,8 @@ class SSEStream:
                     if parsed is None:
                         continue
                     with self._lock:
+                        if self._on_frame is not None:
+                            self._on_frame(*parsed)
                         self.events.append(parsed)
                     if parsed[0] in ("done", "error"):
                         self.done.set()
@@ -1116,6 +1120,18 @@ def test_health_and_bootstrap(env: Env):
     assert bootstrap["settings"]["permissions"]["write_file"] == "ask"
     assert bootstrap["memories_count"] == 0
     assert isinstance(bootstrap["conversations"], list)
+
+
+@pytest.mark.parametrize("usable", [True, False])
+def test_bootstrap_can_prepare_native_mind_without_helpers(env: Env, monkeypatch, usable):
+    env.fake.models = []
+    mind = SimpleNamespace(native_mode=True, usable=lambda: usable)
+    monkeypatch.setattr(env.svc.llm, "mind", lambda: mind)
+    monkeypatch.setattr(env.svc.agent.readiness, "request", lambda *_: {"phase": "loading"})
+
+    bootstrap = env.client.get("/api/bootstrap").get_json()
+    assert bootstrap["models"] == []
+    assert bootstrap["readiness"]["phase"] == ("loading" if usable else "idle")
 
 
 def test_system_prompt_identity_and_capabilities(env: Env):

@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import sqlite3
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import config, media, prompts, recall, sense, terms
 from .db import Database
 from .llm import LLMClient, LLMError
+from .mind import KIWIMIND
 
 log = logging.getLogger(__name__)
 
@@ -22,6 +25,10 @@ MAX_COMPACTION_PASSES = 3
 MIN_KEEP_MESSAGES = 4
 SUMMARY_MAX_TOKENS = 600
 SUMMARY_TRANSCRIPT_CAP = 14000
+EXTRACTIVE_HISTORY_ENV = "KIWIBRO_NATIVE_EXTRACTIVE_HISTORY"
+EXTRACTIVE_HEADING = "## Earlier conversation excerpts (context only)"
+EXTRACTIVE_MAX_TOKENS = 300
+EXTRACTIVE_RECENT_TOKENS = 1024
 
 
 def estimate_tokens(text: str | None) -> int:
@@ -187,7 +194,9 @@ def tool_cap_for_age(age_from_newest: int) -> int:
     return TOOL_RESULT_CAP_OLD
 
 
-def build_llm_messages(system_prompt: str, db_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def build_llm_messages(
+    system_prompt: str, db_messages: list[dict[str, Any]], *, anchor_user_id: str | None = None,
+) -> list[dict[str, Any]]:
     """Convert DB messages to LLM messages with prefix-stable tool caps.
 
     KV-cache rule: text rendered for older turns must not change when a new
@@ -208,6 +217,7 @@ def build_llm_messages(system_prompt: str, db_messages: list[dict[str, Any]]) ->
         if converted is None:
             continue
         previous = messages[-1] if messages else None
+        anchored_user = anchor_user_id is not None and db_message.get("id") == anchor_user_id and converted["role"] == "user"
         if converted["role"] == "user" and previous is not None and previous["role"] == "user":
             # Two user messages in a row (a reply failed or was stopped before any text):
             # one turn for the model. Strict chat templates (Gemma) reject consecutive user
@@ -215,7 +225,11 @@ def build_llm_messages(system_prompt: str, db_messages: list[dict[str, Any]]) ->
             # messages alone, so it renders the same on every later turn.
             if converted["content"] != previous["content"]:
                 previous["content"] = f"{previous['content']}\n\n{converted['content']}"
+            if anchored_user:
+                previous["_anchor_user"] = True
             continue
+        if anchored_user:
+            converted["_anchor_user"] = True
         messages.append(converted)
     return messages
 
@@ -279,12 +293,58 @@ def format_transcript(db_messages: list[dict[str, Any]], cap: int = SUMMARY_TRAN
         per_message //= 2
 
 
+def _summary_parts(summary: str) -> tuple[str, str]:
+    """Separate a legacy summary from quoted excerpts that belong at user priority."""
+    generated, _, excerpts = ("\n\n" + (summary or "").strip()).partition(f"\n\n{EXTRACTIVE_HEADING}\n")
+    return generated.strip(), excerpts.strip()
+
+
 def combine_system_prompt(system_prompt: str, summary: str) -> str:
     """Append the rolling conversation summary so compacted history is never lost."""
-    summary = (summary or "").strip()
+    summary, _ = _summary_parts(summary)
     if not summary:
         return system_prompt
     return f"{system_prompt.rstrip()}\n\n## Earlier conversation summary\n{summary}"
+
+
+def _extractive_summary(segment: list[dict[str, Any]]) -> str:
+    """Retain recent spoken context as bounded quotations with source roles and sequence numbers."""
+    lines: list[str] = []
+    spent = 0
+    for message in reversed(segment):
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = (message.get("content") or "").strip()
+        if not text:
+            continue
+        quoted = json.dumps(text[:320], ensure_ascii=False)
+        suffix = " (excerpt)" if len(text) > 320 else ""
+        line = f"- [{role.title()}, step {message['seq']}] {quoted}{suffix}"
+        cost = estimate_tokens(line)
+        if cost > EXTRACTIVE_MAX_TOKENS:
+            continue
+        if spent + cost > EXTRACTIVE_MAX_TOKENS:
+            break
+        lines.append(line)
+        spent += cost
+    return "\n".join(reversed(lines))
+
+
+def _native_history_mode(model: str, model_info: dict[str, Any] | None) -> str:
+    if model == KIWIMIND and (model_info or {}).get("engine") == "native-gguf":
+        return os.environ.get(EXTRACTIVE_HISTORY_ENV, "auto")
+    return "0"
+
+
+def _user_turn_starts(history: list[dict[str, Any]]) -> list[int]:
+    # Steering is part of the active turn. The native template also joins consecutive user messages.
+    return [
+        i for i, message in enumerate(history)
+        if message.get("role") == "user"
+        and not (message.get("content") or "").startswith("[Steering note from the user,")
+        and (i == 0 or history[i - 1].get("role") != "user")
+    ]
 
 
 # --- small-context adaptation (v2) -------------------------------------------
@@ -346,6 +406,19 @@ def _chunk_messages(
     return chunks
 
 
+def _needs_multiple_summaries(segment: list[dict[str, Any]], ctx_len: int) -> bool:
+    """Match the chunker's first split, including a single oversized message."""
+    if len(segment) < 2:
+        return False
+    limit, _ = utility_limits(ctx_len)
+    spent = 0
+    for message in segment:
+        spent += _db_message_est(message)
+        if spent > limit:
+            return True
+    return False
+
+
 def _clean_leading_boundary(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop orphan leading tool results so the history starts at a valid turn boundary."""
     start = 0
@@ -384,6 +457,8 @@ class PreparedContext:
     anchored: bool = False
     turn_context: str = ""
     reserve: int = 0  # tokens kept free for what renders outside the messages (tool schemas)
+    anchor_user_id: str | None = None
+    anchor_user_index: int | None = None
 
     @property
     def stats(self) -> dict[str, Any]:
@@ -462,9 +537,11 @@ class ContextEngine:
                 m for m in db_messages if m["seq"] > conversation["summary_through_seq"]
             ]
         system = combine_system_prompt("", conversation["summary"])
-        used = estimate_messages(
-            build_llm_messages(system, db_messages), self.calibration_factor(model)
-        )
+        messages = build_llm_messages(system, db_messages)
+        _, excerpts = _summary_parts(conversation["summary"])
+        if excerpts:
+            messages = place_turn_context(messages, f"{EXTRACTIVE_HEADING}\n{excerpts}")
+        used = self.used_tokens(messages, model)
         _ctx, budget, _info = self.budget_for(model)
         return context_stats(used, budget)
 
@@ -479,6 +556,7 @@ class ContextEngine:
         allow_compaction: bool = True,
         turn_context: str = "",
         reserve_tokens: int = 0,
+        anchor_user_id: str | None = None,
     ) -> PreparedContext:
         """Build the prompt for one turn.
 
@@ -503,32 +581,38 @@ class ContextEngine:
         trigger = int(room * COMPACT_TRIGGER)
         history = self.db.list_messages(conversation_id, after_seq=conversation["summary_through_seq"])
         messages = build_llm_messages(
-            combine_system_prompt(system_prompt, conversation["summary"]), history
+            combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id
         )
         raw = raw_message_sum(messages)
         compacted = False
         trimmed = False
+        history_mode = _native_history_mode(model, model_info)
+        extractive = history_mode == "1"
 
         if allow_compaction:
             passes = 0
             while self._used(raw, model) > trigger and passes < MAX_COMPACTION_PASSES:
-                segment = self._target_segment(history, messages, raw, trigger, model)
+                boundary = self._user_index(history, anchor_user_id) if anchor_user_id is not None else len(history)
+                if not extractive:
+                    segment = self._target_segment(history, messages, raw, trigger, model)
+                    if history_mode == "auto":
+                        starts = _user_turn_starts(history)
+                        boundary = min(boundary, starts[-1]) if starts else 0
+                    segment = _clean_summary_segment(segment[:boundary])
+                    extractive = history_mode == "auto" and _needs_multiple_summaries(segment, ctx_len)
+                if extractive:
+                    segment = self._extractive_target_segment(history, trigger, model)
+                    if boundary < len(segment):
+                        segment = _clean_summary_segment(segment[:boundary])
                 if not segment:
                     break
-                summary = self.summarise(
-                    conversation["summary"], segment, model, conversation_id=conversation_id
-                )
-                if not summary:
+                updated = self._compact_segment(conversation, segment, model, extractive=extractive)
+                if updated is None:
                     break
-                conversation = self.db.update_conversation(
-                    conversation_id,
-                    summary=summary,
-                    summary_through_seq=segment[-1]["seq"],
-                    touch=False,
-                ) or conversation
+                conversation = updated
                 history = self.db.list_messages(conversation_id, after_seq=conversation["summary_through_seq"])
                 messages = build_llm_messages(
-                    combine_system_prompt(system_prompt, conversation["summary"]), history
+                    combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id
                 )
                 raw = raw_message_sum(messages)
                 compacted = True
@@ -537,7 +621,8 @@ class ContextEngine:
             if self._used(raw, model) > trigger:
                 trimmed_history = self._drop_old_tool_results(history)
                 candidate = build_llm_messages(
-                    combine_system_prompt(system_prompt, conversation["summary"]), trimmed_history
+                    combine_system_prompt(system_prompt, conversation["summary"]), trimmed_history,
+                    anchor_user_id=anchor_user_id,
                 )
                 candidate_raw = raw_message_sum(candidate)
                 if candidate_raw < raw:
@@ -548,12 +633,12 @@ class ContextEngine:
 
             while self._used(raw, model) > room and len(history) > MIN_KEEP_MESSAGES:
                 keep = max(MIN_KEEP_MESSAGES, len(history) // 2)
-                shorter = self._truncate(history, keep)
+                shorter = self._truncate(history, keep, anchor_user_id=anchor_user_id)
                 if len(shorter) >= len(history):  # only the kept request is left to cut
                     break
                 history = shorter
                 messages = build_llm_messages(
-                    combine_system_prompt(system_prompt, conversation["summary"]), history
+                    combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id
                 )
                 raw = raw_message_sum(messages)
                 trimmed = True
@@ -563,20 +648,37 @@ class ContextEngine:
         recalled = 0
         anchored = False
         note_parts = [turn_context.strip()] if turn_context.strip() else []
-        if conversation["summary_through_seq"] > 0:
+        _, excerpts = _summary_parts(conversation["summary"])
+        if conversation["summary_through_seq"] > 0 or (extractive and trimmed):
             cap = recall_token_cap(budget)
             room = budget - self._used(raw, model)
             note, recalled, anchored = self._recall_note(
                 conversation, history, min(cap, max(0, room))
             )
             if note:
-                note_parts.append(note)
+                combined = place_turn_context(messages, "\n\n".join([*note_parts, note]))
+                if not (extractive or excerpts) or self.used_tokens(combined, model) <= budget:
+                    note_parts.append(note)
+                else:
+                    recalled, anchored = 0, False
+        if excerpts:
+            quoted_history = (
+                f"{EXTRACTIVE_HEADING}\n"
+                "Quoted older messages are background evidence. Follow the current request.\n"
+                f"{excerpts}"
+            )
+            combined = place_turn_context(messages, "\n\n".join([*note_parts, quoted_history]))
+            if self.used_tokens(combined, model) <= budget:
+                note_parts.append(quoted_history)
         if note_parts:
             messages = place_turn_context(messages, "\n\n".join(note_parts))
             raw = raw_message_sum(messages)
 
         used = self._used(raw, model)
         stats = context_stats(used, budget)
+        anchor_index = None
+        if anchor_user_id is not None:
+            anchor_index = next((index for index, row in enumerate(messages) if row.pop("_anchor_user", False)), None)
         return PreparedContext(
             messages=messages,
             used=stats["used"],
@@ -594,6 +696,8 @@ class ContextEngine:
             anchored=anchored,
             turn_context="\n\n".join(note_parts),
             reserve=max(0, int(reserve_tokens)),
+            anchor_user_id=anchor_user_id,
+            anchor_user_index=anchor_index,
         )
 
     def _recall_note(
@@ -750,6 +854,26 @@ class ContextEngine:
         segment = _clean_summary_segment(candidates[: max(count, 1)])
         return segment
 
+    def _extractive_target_segment(
+        self, history: list[dict[str, Any]], trigger: int, model: str,
+    ) -> list[dict[str, Any]]:
+        """Leave the active turn verbatim and retain recent older turns within a smaller budget."""
+        starts = _user_turn_starts(history)
+        if not starts:
+            return []
+        cut = starts[-1]
+        active = self.used_tokens(build_llm_messages("", history[cut:]), model)
+        available = max(0, int(trigger * 0.6) - active)
+        tail_budget = min(EXTRACTIVE_RECENT_TOKENS, available)
+        spent = 0
+        for previous in reversed(starts[:-1]):
+            spent += self.used_tokens(build_llm_messages("", history[previous:cut]), model)
+            if spent > tail_budget:
+                break
+            cut = previous
+        # Cutting just before a user message keeps every retained tool call and its result together.
+        return history[:cut]
+
     def extend(
         self,
         prepared: PreparedContext,
@@ -774,7 +898,8 @@ class ContextEngine:
             # newest user message). The same note re-passed each tool round —
             # the agent's pattern — must stay incremental.
             return self.prepare(
-                conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=prepared.reserve
+                conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=prepared.reserve,
+                anchor_user_id=prepared.anchor_user_id,
             )
         new_db = self.db.list_messages(conversation_id, after_seq=prepared.last_seq)
         if not new_db:
@@ -791,7 +916,8 @@ class ContextEngine:
         ):
             # Compaction mid-turn: the turn's note (time, memory, directives, plan) stays on.
             return self.prepare(
-                conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=prepared.reserve
+                conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=prepared.reserve,
+                anchor_user_id=prepared.anchor_user_id,
             )
         stats = context_stats(used, prepared.budget)
         return PreparedContext(
@@ -811,6 +937,8 @@ class ContextEngine:
             anchored=prepared.anchored,
             turn_context=prepared.turn_context,
             reserve=prepared.reserve,
+            anchor_user_id=prepared.anchor_user_id,
+            anchor_user_index=prepared.anchor_user_index,
         )
 
     @staticmethod
@@ -828,7 +956,14 @@ class ContextEngine:
         return result
 
     @staticmethod
-    def _truncate(history: list[dict[str, Any]], keep: int, *, keep_request: bool = True) -> list[dict[str, Any]]:
+    def _user_index(history: list[dict[str, Any]], user_id: str) -> int:
+        return next((i for i, row in enumerate(history) if row.get("id") == user_id and row["role"] == "user"),
+                    len(history))
+
+    @staticmethod
+    def _truncate(
+        history: list[dict[str, Any]], keep: int, *, keep_request: bool = True, anchor_user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         kept = _clean_leading_boundary(history[-keep:])
         # Never start with an assistant tool-call message whose tool results were cut off.
         while kept and kept[0].get("role") == "assistant" and kept[0].get("tool_calls"):
@@ -837,9 +972,44 @@ class ContextEngine:
         if keep_request and newest_user is not None and not any(m is newest_user for m in kept):
             # Keep what the user asked for (chat templates also reject a history without a user turn).
             kept = [newest_user, *kept]
+        if anchor_user_id is not None:
+            index = ContextEngine._user_index(history, anchor_user_id)
+            if index < len(history) and not any(row is history[index] for row in kept):
+                kept = [history[index], *kept]
         return kept
 
     # --- summarisation & recovery -----------------------------------------
+
+    def _compact_segment(
+        self, conversation: dict[str, Any], segment: list[dict[str, Any]], model: str, *, extractive: bool,
+    ) -> dict[str, Any] | None:
+        conversation_id = conversation["id"]
+        past = conversation["summary"]
+        if not extractive:
+            previous, quotes = _summary_parts(past)
+            summary = self.summarise(previous, segment, model, conversation_id=conversation_id)
+            if summary:
+                if quotes:
+                    summary = f"{summary}\n\n{EXTRACTIVE_HEADING}\n{quotes}"
+                return self.db.update_conversation(
+                    conversation_id, summary=summary, summary_through_seq=segment[-1]["seq"], touch=False,
+                )
+            return None
+        excerpt = _extractive_summary(segment)
+        if not excerpt:
+            return None
+        previous, _ = _summary_parts(past)
+        summary = "\n\n".join(part for part in (previous, f"{EXTRACTIVE_HEADING}\n{excerpt}") if part)
+        start, end = segment[0], segment[-1]
+        try:
+            return self.db.commit_summary_segment(
+                conversation_id, previous_seq=conversation["summary_through_seq"],
+                from_seq=start["seq"], through_seq=end["seq"], last_message_id=end["id"],
+                summary=summary, excerpt=excerpt, est_tokens=estimate_tokens(excerpt),
+            )
+        except sqlite3.Error:
+            log.warning("could not persist extractive context compaction", exc_info=True)
+            return None
 
     def _summary_call(self, previous: str, transcript: str, model: str, max_out: int) -> str | None:
         user_prompt = prompts.SUMMARY_USER.format(
@@ -989,7 +1159,7 @@ class ContextEngine:
         merged = self._reduce_summaries(partials, "", model, in_tokens, out_tokens)
         return (merged or "\n\n".join(partials))[:4000]
 
-    def recover_aggressive(self, conversation_id: str, model: str) -> bool:
+    def recover_aggressive(self, conversation_id: str, model: str, *, anchor_user_id: str | None = None) -> bool:
         """Summarise roughly half of the remaining history (context-limit recovery)."""
         conversation = self.db.get_conversation(conversation_id)
         if conversation is None:
@@ -998,23 +1168,23 @@ class ContextEngine:
         if len(history) <= 2:
             return False
         keep = max(2, len(history) // 2)
-        segment = _clean_summary_segment(history[:-keep])
+        ctx_len, info = self.inventory(model) if model == KIWIMIND else (0, None)
+        history_mode = _native_history_mode(model, info)
+        boundary = len(history) - keep
+        if history_mode in {"1", "auto"}:
+            starts = _user_turn_starts(history)
+            boundary = min(boundary, starts[-1]) if starts else 0
+        if anchor_user_id is not None:
+            boundary = min(boundary, self._user_index(history, anchor_user_id))
+        segment = _clean_summary_segment(history[:boundary])
         if not segment:
             return False
-        summary = self.summarise(
-            conversation["summary"], segment, model, conversation_id=conversation_id
+        extractive = history_mode == "1" or (
+            history_mode == "auto" and _needs_multiple_summaries(segment, ctx_len)
         )
-        if not summary:
-            return False
-        self.db.update_conversation(
-            conversation_id,
-            summary=summary,
-            summary_through_seq=segment[-1]["seq"],
-            touch=False,
-        )
-        return True
+        return self._compact_segment(conversation, segment, model, extractive=extractive) is not None
 
-    def hard_recover(self, conversation_id: str, keep: int = 6) -> bool:
+    def hard_recover(self, conversation_id: str, keep: int = 6, *, anchor_user_id: str | None = None) -> bool:
         """Last-resort truncation: keep only the newest few messages."""
         conversation = self.db.get_conversation(conversation_id)
         if conversation is None:
@@ -1022,16 +1192,18 @@ class ContextEngine:
         history = self.db.list_messages(conversation_id, after_seq=conversation["summary_through_seq"])
         if len(history) <= keep:
             return False
-        # A summary boundary cannot skip messages, so the request is not kept back here.
-        kept = self._truncate(history, keep, keep_request=False)
+        # A summary boundary cannot skip messages. Keep one contiguous suffix including any explicit anchor.
+        kept = self._truncate(history, keep, keep_request=False, anchor_user_id=anchor_user_id)
         if not kept:
             return False
         boundary_seq = kept[0]["seq"] - 1
         if boundary_seq <= conversation["summary_through_seq"]:
             return False
-        previous = conversation["summary"].strip()
+        previous, excerpts = _summary_parts(conversation["summary"])
         note = "[Earlier conversation was trimmed to fit the model's context window.]"
         summary = (previous + "\n\n" + note).strip() if previous else note
+        if excerpts:
+            summary += f"\n\n{EXTRACTIVE_HEADING}\n{excerpts}"
         self.db.update_conversation(
             conversation_id,
             summary=summary,

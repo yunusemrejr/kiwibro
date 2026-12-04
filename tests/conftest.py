@@ -7,9 +7,20 @@ all test files without each one importing it.
 
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
+import tempfile
+
 import pytest
 
-from test_backend import env  # noqa: F401  (re-exported fixture)
+# The task board picks its file when kiwibro is imported, so the default data folder is pointed at a
+# throwaway one before that import: no test run writes into the user's own Kiwibro data.
+_DEFAULT_DATA = tempfile.mkdtemp(prefix="kiwibro-tests-")
+os.environ["KIWIBRO_DATA_DIR"] = _DEFAULT_DATA
+atexit.register(shutil.rmtree, _DEFAULT_DATA, ignore_errors=True)
+
+from test_backend import env  # noqa: E402,F401  (re-exported fixture)
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +30,12 @@ def hermetic_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     Tests that need another app's folders (see test_engine) delete these switches again."""
     monkeypatch.setenv("KIWIBRO_OWN_MODELS_ONLY", "1")
     monkeypatch.setenv("KIWIBRO_OWN_RUNTIME_ONLY", "1")
+
+
+@pytest.fixture(autouse=True)
+def private_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Code that falls back to the default data folder lands in a test folder, never in the user's own."""
+    monkeypatch.setenv("KIWIBRO_DATA_DIR", str(tmp_path_factory.mktemp("default-data")))
 
 
 @pytest.fixture(autouse=True)

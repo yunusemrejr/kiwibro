@@ -111,7 +111,7 @@ const state = {
   settings: null,
   models: [],
   currentModel: null,
-  mind: null, // GET /api/mind: { usable, installed, helper, ... } or null until loaded
+  mind: undefined, // GET /api/mind: undefined while loading, null when unavailable
   online: true, // health.online: false when the computer has no internet
   conversations: [],
   convFilter: "",
@@ -655,6 +655,7 @@ async function refreshMind() {
     state.mind = null;
   }
   renderHeaderModel();
+  howView?.refreshIfOpen();
 }
 
 async function refreshModels({ quiet = false } = {}) {
@@ -666,9 +667,14 @@ async function refreshModels({ quiet = false } = {}) {
     state.engineError = data.engine_error || null;
     state.mind = mind;
     renderHeaderModel();
+    howView?.refreshIfOpen();
     updateComposerState();
     return true;
   } catch (error) {
+    if (state.mind === undefined) {
+      state.mind = null;
+      howView?.refreshIfOpen();
+    }
     if (!quiet) toast(error?.message || "Couldn't refresh models", { tone: "error" });
     return false;
   }
@@ -1936,7 +1942,7 @@ function initSheets() {
     },
   });
 
-  howView = createHowView({ dialog: els.howSheet });
+  howView = createHowView({ dialog: els.howSheet, getMind: () => state.mind });
 
   for (const dialog of [els.memorySheet, els.settingsSheet, els.modelsSheet, els.notesSheet, els.howSheet]) {
     wireDialog(dialog);

@@ -13,7 +13,7 @@ from typing import Any, Callable
 from flask import Flask, Response, jsonify, request
 from werkzeug.exceptions import HTTPException
 
-from . import config
+from . import config, desktop
 from .agent import AgentManager, retitle_small_talk_chats
 from .api import bp, error_body
 from .context import ContextEngine
@@ -25,6 +25,7 @@ from .notes import Notebook
 from .presence import Presence
 from .readiness import Readiness
 from .runtime import Installer
+from .schedule import ScheduleRunner, ScheduleStore
 from .search import SearchEngine
 
 log = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ class Services:
     data_dir: Path
     hub: Hub
     installer: Installer
+    schedules: ScheduleStore
 
 
 def _configure_logging(data_dir: Path) -> None:
@@ -173,6 +175,7 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
         data_dir=data_dir,
         hub=hub,
         installer=installer,
+        schedules=ScheduleStore(data_dir),
     )
     app.extensions["kiwibro"] = services
     presence = Presence(
@@ -184,6 +187,9 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
     if not app.config.get("TESTING") and os.environ.get("KIWIMIND_AUTOSTART", "1") != "0":
         llm.mind().start_background()  # Kiwi Mind is the main brain: have it ready before the first message
     app.extensions["kiwibro_presence"] = presence
+    if not app.config.get("TESTING"):
+        ScheduleRunner(services.schedules, busy=lambda: bool(agent.active_turns()) or presence.gone(),
+                       run_turn=agent.run_scheduled, notify=desktop.notify).start()
 
     app.register_blueprint(bp)
 

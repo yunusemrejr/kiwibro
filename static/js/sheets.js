@@ -61,6 +61,7 @@ const PERMISSION_ORDER = [
   "doc_add",
   "doc_list",
   "convert_document",
+  "schedule",
   "remote",
   "workspace",
   "undo_changes",

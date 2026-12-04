@@ -486,3 +486,53 @@ def test_the_little_memory_prompt_is_worked_examples_then_the_transcript(tmp_pat
     assert len(messages) == 2 + 2 * len(prompts.LITTLE_MEMORY_EXAMPLES)
     assert messages[-1] == {"role": "user", "content": "I keep bees."}  # only what the user wrote
     assert "Already remembered" not in messages[-1]["content"]
+
+
+# -------------------------------------------------------------------------------- with the native pack
+
+
+def native_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expert: FakeLittle | None,
+                  ) -> tuple[LLMClient, list[dict[str, Any]]]:
+    client, mind, _little, _conductor = client_with(tmp_path, monkeypatch, little=FakeLittle(LittleError("no model")))
+    trunk: list[dict[str, Any]] = []
+
+    def complete(self: Any, messages: Any, **kwargs: Any) -> Completion:
+        trunk.append(kwargs)
+        return Completion(text='{"ops": []}', finish_reason="stop")
+
+    monkeypatch.setattr(type(mind), "native_mode", property(lambda self: True))
+    monkeypatch.setattr(type(mind), "complete", complete)
+    if expert is not None:
+        mind.memory_expert = expert
+    return client, trunk
+
+
+def test_native_memory_notes_go_to_the_installed_expert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    expert = FakeLittle(text="none")
+    client, trunk = native_client(tmp_path, monkeypatch, expert)
+    with background("memory", defer=True, messages=MESSAGES, convert=lambda _text: '{"ops": []}'):
+        assert client.complete_json(model=KIWIMIND, messages=MESSAGES) == {"ops": []}
+    assert len(expert.calls) == 1 and expert.calls[0]["defer"] is True and trunk == []
+
+
+def test_native_trunk_writes_memory_notes_without_the_expert_or_when_it_fails(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, trunk = native_client(tmp_path, monkeypatch, None)  # no expert file on this computer
+    with background("memory", defer=True, messages=MESSAGES, convert=lambda _text: '{"ops": []}'):
+        client.complete_json(model=KIWIMIND, messages=MESSAGES)
+    assert len(trunk) == 1 and trunk[0]["response_format"] is not None
+
+    failing = FakeLittle(LittleError("server did not start"))
+    client, trunk = native_client(tmp_path / "second", monkeypatch, failing)
+    with background("memory", defer=True, messages=MESSAGES, convert=lambda _text: '{"ops": []}'):
+        client.complete_json(model=KIWIMIND, messages=MESSAGES)
+    assert len(failing.calls) == 1 and len(trunk) == 1
+
+
+def test_native_replies_and_summaries_stay_on_the_trunk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    expert = FakeLittle(text="none")
+    client, trunk = native_client(tmp_path, monkeypatch, expert)
+    client.complete(model=KIWIMIND, messages=MESSAGES)
+    with background("summary"):
+        client.complete(model=KIWIMIND, messages=MESSAGES)
+    assert expert.calls == [] and len(trunk) == 2

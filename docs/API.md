@@ -195,10 +195,25 @@ primary pack's installation status and any problem with its runtime.
 their process is `running`, and their own `download` state. The top-level `download` reports
 the primary pack's progress.
 
+With `KIWIMIND_CANDIDATE=1`, the response describes the native GGUF pack. It reports
+`engine: "native-gguf"` and `active: "candidate"` when usable. A checked pack includes
+`base`, `architecture`, `quant`, `ctx`, `bytes`, `vision` and `capabilities` for
+tools, thinking and reasoning effort. The optional `expert_bank` object reports
+`experts_before`, `experts_after`, `top_k_before` and `top_k_after`.
+For a compact dense Gemma pack, `feed_forward` reports `layers`,
+`width_before` and `width_after` when the served GGUF header agrees with the
+layer count and current width.
+`mtp` reports whether the checked pack includes a compatible multi-token
+prediction head. Activation depends on the runtime, placement and adapter settings.
+When a checked pack registers a task LoRA, `task_adapter` reports its `tasks`
+and configured `scale`. A registered adapter may stay at zero for a request.
+[Candidate manifest and verification](MIND-CANDIDATE.md)
+
 ### `POST /api/mind/download`
 Starts or resumes the selected pack using the optional `target` query parameter.
 The default `primary` downloads to `<data>/mind/`, `legacy` to `<data>/mind/legacy/`,
-and `memory` to `<data>/mind/experts/`.
+`memory` to `<data>/mind/experts/`, and `candidate` to `<data>/mind/candidate/`.
+In candidate mode, use `primary` or `candidate` to download the native pack.
 `{"ok": true, "download": {"state": "running", "done_bytes": 120000000,
 "total_bytes": 2608165792}}`. A download already running is returned as it is.
 
@@ -611,6 +626,22 @@ Body `{"action": "add", "conversation_id": "c_...", ...}`. `action` (default `ad
 tool: `title`, `notes`, `priority`, `depends_on` (add); `task_id`, `status`, `title`, `notes`,
 `priority` (update); `task_id` (delete); `only_done` (clear). Returns `{"ok": ..., "tasks": [...],
 "summary": "..."}`; `400` when `ok` is false (for example, a task id that does not exist).
+
+### `GET /api/schedules`
+Returns `{"schedules": [...]}` for prompts created by the `schedule` tool. Each entry includes
+`id`, `prompt`, `kind` (`once`, `interval`, `daily`, or `weekly`), its timing fields, `enabled`,
+`created_at`, `next_run`, `last_run`, `last_status`, and `conversation_id`. Run and creation
+timestamps are in epoch seconds; `next_run` is null for an expired one-time prompt. Prompts
+run only while Kiwibro is open.
+
+### `DELETE /api/schedules/<id>`
+Removes a schedule and returns `{"ok": true}`. It does not delete the conversation or stop
+a turn already in progress. Returns `404 not_found` for an unknown schedule.
+
+### `PATCH /api/schedules/<id>`
+Send `{"enabled": false}` to pause or `{"enabled": true}` to resume. Returns
+`{"schedule": {...}}`, `400 bad_request` for a malformed body, `404 not_found` for an unknown
+schedule, or `409 schedule_finished` if a finished one-time schedule cannot be resumed.
 
 ### `GET /api/terminals?conversation_id=`
 `{"ok": true, "terminals": [...]}`: the terminal sessions of a chat, newest first, without

@@ -16,6 +16,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
@@ -23,7 +24,7 @@ import requests
 
 from . import capabilities as caps
 from . import config
-from .inference import NO_THINKING
+from .inference import NO_THINKING, PREFIX_TRACKER
 from .mind import KIWIMIND
 
 log = logging.getLogger(__name__)
@@ -235,6 +236,8 @@ def classify_http_error(status: int, body: str) -> LLMError:
     """Map a non-200 response from the model server to a typed error."""
     text = (body or "").lower()
     if status >= 500:
+        if "errordevicelost" in text or "vk_error_device_lost" in text:
+            return LLMError("device_lost", "The graphics device stopped responding.", status)
         return LLMError("server", "The model server had an error. Try again.", status)
     if status in (400, 413, 422):
         if any(marker in text for marker in _TOOL_MARKERS):
@@ -329,8 +332,12 @@ class LLMClient:
         with self._direct_lock:
             if self._direct is None:
                 from .engine import DirectEngine
+                from .mind.native_generic import NATIVE_MODEL
 
-                self._direct = DirectEngine(self._settings, self._data_dir)
+                self._direct = DirectEngine(
+                    self._settings, self._data_dir,
+                    managed={NATIVE_MODEL: lambda: self.mind().managed_native_model()},
+                )
             return self._direct
 
     def mind(self) -> Any:
@@ -339,9 +346,18 @@ class LLMClient:
             if self._mind is None:
                 from .mind.service import Mind
 
+                candidate = os.environ.get("KIWIMIND_CANDIDATE") == "1"
                 self._mind = Mind(self._data_dir, helper=self.helper, helper_stream=self.stream_chat,
-                                  runtime=self._mind_runtime)
+                                  runtime=self._mind_runtime, native_engine=self.direct_engine if candidate else None)
             return self._mind
+
+    def native_schema_tokens(self, tools: list[dict[str, Any]]) -> int | None:
+        return self.mind().native_schema_tokens(tools)
+
+    def mind_server(self) -> int | None:
+        """The process that runs Kiwi Mind's model now, None while none does. A new one starts with an empty cache."""
+        pid = self.mind().health().get("pid")
+        return pid if isinstance(pid, int) else None
 
     def _mind_runtime(self) -> Any:
         """The llama.cpp build a Kiwi Mind 3 pack runs on (None when none is installed)."""
@@ -368,22 +384,27 @@ class LLMClient:
             return by_id[chosen]
         return by_id.get(self.direct_engine().canonical(chosen)) if self.direct_on() else None
 
+    def _adapter_model(self, model: str) -> str | None:
+        if model == KIWIMIND:
+            from .mind.native_generic import NATIVE_MODEL
+
+            return NATIVE_MODEL if self.mind().native_mode else None
+        return model if self.direct_on() else None
+
     def has_adapters(self, model: str) -> bool:
         """Whether ``model`` is running with task adapters loaded."""
-        if not self.direct_on():
-            return False
         try:
-            server = self.direct_engine().loaded(model)
+            native_id = self._adapter_model(model)
+            server = self.direct_engine().loaded(native_id) if native_id is not None else None
         except Exception:  # noqa: BLE001
             return False
         return bool(server is not None and server.adapters)
 
     def adapters_on(self, model: str, messages: list[dict[str, Any]], task: str | None = None) -> list[Any]:
-        """The task adapters a request with these messages runs with (none when attached)."""
-        if not self.direct_on():
-            return []
+        """The local task adapters a request with these messages runs with."""
         try:
-            return self.direct_engine().adapters_on(model, messages, task)
+            native_id = self._adapter_model(model)
+            return self.direct_engine().adapters_on(native_id, messages, task) if native_id is not None else []
         except Exception:  # noqa: BLE001 - adapters are optional; never break a turn over them
             return []
 
@@ -410,13 +431,13 @@ class LLMClient:
         return stopped + (self._mind.stop_idle(min_idle_s) if self._mind is not None else 0)
 
     @contextmanager
-    def _serving(self, model: str) -> Iterator[str]:
-        """The base URL that serves ``model``: a server of our own held busy for the
-        request (started just in time), or the attached one."""
-        if not self.direct_on():
-            yield self.server_url()
+    def _serving(self, model: str) -> Iterator[tuple[str, Callable[..., requests.Response]]]:
+        """The model URL and its transport, with any managed server held busy for the request."""
+        attached = self.server_url()
+        if attached:
+            yield attached, requests.post
             return
-        from .engine import EngineError
+        from .engine import EngineError, loopback_request
 
         engine = self.direct_engine()
         try:
@@ -424,7 +445,7 @@ class LLMClient:
         except EngineError as exc:
             raise LLMError("engine", str(exc)) from exc
         try:
-            yield server.url
+            yield server.url, partial(loopback_request, "POST")
         finally:
             engine.release(server)
 
@@ -492,8 +513,11 @@ class LLMClient:
         return models[0]["id"] if models else None
 
     def resolve_model(self, requested: str | None = None) -> str:
-        if self.mind().usable():  # Kiwi Mind always leads; the selected model is its helper
+        mind = self.mind()
+        if mind.usable():  # Kiwi Mind always leads; the selected model is its helper
             return KIWIMIND
+        if mind.native_mode:
+            raise LLMError("no_model", mind.reason())
         ok, models, error = self.models_status()
         if not ok:
             if self.direct_on():
@@ -591,16 +615,20 @@ class LLMClient:
     ) -> ChatResult:
         conversation, events = _take_turn()
         if model == KIWIMIND:  # open_call is Kiwi Mind's: other models ignore it
-            return self.mind().stream(
+            mind = self.mind()
+            native = {"extra": extra, "on_reasoning": on_reasoning, "on_rewrite": on_rewrite} if mind.native_mode else {}
+            return mind.stream(
                 messages=messages, tools=tools, temperature=temperature, max_tokens=max_tokens, on_delta=on_delta,
-                abort=abort, conversation=conversation, events=events, open_call=open_call,
+                abort=abort, conversation=conversation, events=events, open_call=open_call, **native,
             )
         if events is not None:
             self._announce_helper(model, events)
         use_tools = bool(tools)
         base = url = ""  # set by _serving below, before attempt() runs
+        generated = False
 
-        def attempt(with_tools: bool) -> ChatResult:
+        def attempt(with_tools: bool, post: Callable[..., requests.Response]) -> ChatResult:
+            nonlocal generated
             payload = self._payload(
                 model, messages, tools if with_tools else None, temperature, max_tokens, stream=True,
                 extra=extra,
@@ -609,7 +637,7 @@ class LLMClient:
             tool_acc: dict[int, dict[str, Any]] = {}
             finished = threading.Event()
             try:
-                with requests.post(
+                with post(
                     url,
                     json=payload,
                     stream=True,
@@ -653,6 +681,7 @@ class LLMClient:
                             log.debug("skipping malformed stream chunk: %.200s", data)
                             continue
                         self._consume_chunk(chunk, result, tool_acc, on_delta, on_reasoning, on_rewrite)
+                        generated = generated or bool(result.content or result.reasoning)
                     if abort is not None and abort.is_set():
                         raise TurnAborted()
             except requests.RequestException as exc:
@@ -668,17 +697,31 @@ class LLMClient:
             result.tool_calls = self._finish_tool_calls(tool_acc)
             return result
 
-        with self._serving(model) as base:
-            url = f"{base}/v1/chat/completions"
-            try:
-                return attempt(use_tools)
-            except ToolsUnsupportedError:
-                if not use_tools:
-                    raise
-                log.info("model %s rejected tools; retrying without tools", model)
-                result = attempt(False)
-                result.tools_disabled = True
-                return result
+        def run() -> ChatResult:
+            nonlocal base, url
+            with self._serving(model) as (base, post):
+                url = f"{base}/v1/chat/completions"
+                try:
+                    return attempt(use_tools, post)
+                except ToolsUnsupportedError:
+                    if not use_tools:
+                        raise
+                    log.info("model %s rejected tools; retrying without tools", model)
+                    result = attempt(False, post)
+                    result.tools_disabled = True
+                    return result
+
+        try:
+            return run()
+        except LLMError as error:
+            if error.kind != "device_lost" or not self.direct_on():
+                raise
+            recovered = self.direct_engine().fallback_managed_gpu(model, base)
+            if not recovered or generated:
+                raise
+            if abort is not None and abort.is_set():
+                raise TurnAborted() from error
+            return run()
 
     def _announce_helper(self, model: str, events: Callable[[str, dict[str, Any]], None]) -> None:
         """A model that is not Kiwi Mind leads this turn: say so, and say why once."""
@@ -705,13 +748,15 @@ class LLMClient:
         the request mid-prefill."""
         conversation, _events = _take_turn()
         if model == KIWIMIND:
-            self.mind().warm(messages, tools, conversation)
+            mind = self.mind()
+            native = {"extra": extra, "abort": abort} if mind.native_mode else {}
+            mind.warm(messages, tools, conversation, **native)
             return
-        with self._serving(model) as base:
+        with self._serving(model) as (base, post):
             payload = self._payload(model, messages, tools, 0.0, 1, stream=True, extra=extra)
             finished = threading.Event()
             try:
-                with requests.post(
+                with post(
                     f"{base}/v1/chat/completions", json=payload, stream=True,
                     timeout=(CONNECT_TIMEOUT, STREAM_READ_TIMEOUT),
                     headers=self._headers({"Accept": "text/event-stream"}),
@@ -767,6 +812,9 @@ class LLMClient:
     ) -> None:
         if not isinstance(chunk, dict):
             return
+        if error := chunk.get("error"):
+            status = error.get("code", 500) if isinstance(error, dict) else 500
+            raise classify_http_error(status if type(status) is int else 500, json.dumps(error))
         usage = _usage(chunk.get("usage"))
         if usage:
             result.usage = usage
@@ -869,6 +917,29 @@ class LLMClient:
         extra: Mapping[str, Any] | None = None,
         abort: threading.Event | None = None,
     ) -> Completion:
+        if model in ("", KIWIMIND):
+            mind = self.mind()
+            if mind.native_mode:
+                from .mind.little import current_job
+                from .mind.native_generic import MEMORY_RESPONSE_FORMAT
+
+                job = current_job()
+                if job is not None and job.kind == "memory" and mind.memory_expert.available():
+                    # The trained 0.6B expert writes memory notes on two CPU threads, so the trunk and the
+                    # graphics chip stay with the reply. Without its file the trunk writes them, as below.
+                    expert = self._little_complete(messages, max_tokens, temperature, abort)
+                    if expert is not None:
+                        return expert
+                if job is not None and job.kind == "memory" and response_format is None:
+                    response_format = MEMORY_RESPONSE_FORMAT
+                # This request takes the model's one slot. The slot holds what finished last, so the chat's
+                # prompt is forgotten when this starts and again when it ends.
+                PREFIX_TRACKER.release(KIWIMIND)
+                try:
+                    return mind.complete(messages, max_tokens=max_tokens, temperature=temperature, abort=abort,
+                                         response_format=response_format)
+                finally:
+                    PREFIX_TRACKER.release(KIWIMIND)
         if model in ("", KIWIMIND) and self.mind().usable():
             # Utility work goes to the selected helper when there is one, else to Kiwi Mind itself. A picture
             # put to Kiwi Mind by name is its own to look at when its pack has vision layers.
@@ -896,7 +967,7 @@ class LLMClient:
                 text=streamed.content or streamed.reasoning or "", usage=streamed.usage,
                 finish_reason=streamed.finish_reason,
             )
-        with self._serving(model) as base:
+        with self._serving(model) as (base, post):
             url = f"{base}/v1/chat/completions"
             payload = self._payload(
                 model, messages, None, temperature, max_tokens, stream=False,
@@ -905,7 +976,7 @@ class LLMClient:
             last_error: LLMError | None = None
             for attempt in range(retries + 1):
                 try:
-                    response = requests.post(
+                    response = post(
                         url,
                         json=payload,
                         timeout=(CONNECT_TIMEOUT, read_timeout),
@@ -1164,9 +1235,9 @@ class LLMClient:
         """Embed texts via ``/v1/embeddings``; returns vectors in input order."""
         if not texts:
             return []
-        with self._serving(model) as base:
+        with self._serving(model) as (base, post):
             try:
-                response = requests.post(
+                response = post(
                     f"{base}/v1/embeddings",
                     json={"model": model, "input": texts},
                     timeout=(CONNECT_TIMEOUT, read_timeout),

@@ -129,6 +129,7 @@ const DEFAULT_PERMISSIONS = {
   doc_add: "auto",
   doc_list: "auto",
   convert_document: "auto",
+  schedule: "ask",
   remote: "ask",
   workspace: "auto",
   undo_changes: "auto",

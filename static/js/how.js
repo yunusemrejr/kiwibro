@@ -366,7 +366,7 @@ function readyParts(root) {
     root.append(tile);
     return tile;
   });
-  text(root, 240, 216, "77 ready parts", "hw-t-tan");
+  text(root, 240, 216, "78 ready parts", "hw-t-tan");
   const chosen = text(root, 240, 236, "picked by code, not by the model");
   const model = box(root, 420, 152, 88, 96, "Model", "", 152);
   const card = s("rect", { class: "hw-part is-on", x: -13, y: -9, width: 26, height: 18, rx: 4 });
@@ -1118,16 +1118,17 @@ const STOPS = [
     title: "Ready parts",
     question: "Why does it not start from a blank page?",
     lines:
-      "Writing a page, a script or a test file from nothing is slow for a small model, and that is where it slips. So Kiwibro keeps a shelf of 77 ready parts. A [[kit]] is a set of working starter files with a few blanks to fill. A [[recipe]] is a short list of proven steps for a job such as fixing a bug or checking a price. Code reads your message, picks the part that fits and hands it to the model along with your words.",
+      "Kiwibro keeps a shelf of 78 ready parts. A [[kit]] is a set of working starter files with a few blanks to fill. A [[recipe]] is a short list of proven steps for a job such as fixing a bug or checking a price. Phrase matching selects a relevant component for the model. A complete request like ‘Create hatch.html as a 3D hinged panel with a top hinge’ can run directly.",
     fact: "The same idea covers small exact questions. A model reads word pieces, not letters, so the r's in strawberry are counted by code and the model is given the count.",
     tech: {
       model: [["Component tool", "Kiwi Mind was trained on the component tool and what it answers, so it knows how to fill a kit and follow a recipe."]],
       app: [
         ["Matching by phrase", "Each part lists the phrases that call for it. The words must come in order and close together, and a kit also needs a word like make or build. The longest phrase wins; a tie picks nothing."],
-        ["47 kits", "Web pages, 3D scenes, music, dashboards, tables, charts, flowcharts, servers, terminal apps, command-line tools, scripts, tests and Ubuntu apps. Files pass the same safety checks as other writes."],
+        ["48 kits", "Web pages, 3D scenes, music, dashboards, tables, charts, flowcharts, servers, terminal apps, command-line tools, scripts, tests and Ubuntu apps. Files pass the same safety checks as other writes."],
         ["30 recipes", "For code, the browser, the terminal, documents and data. The steps use Kiwibro's tools and arrive with the message."],
         ["3D and animation", "The scene kit handles supported actors, movement, sky and ground. Requests outside that set use a custom scene. Page checks look for load errors, layout and visible motion. The 3D kit exposes actor motion separately from camera movement."],
         ["Artifact delivery", "A request to create an HTML file stays open until the requested output has been saved. For a follow-up redesign, Kiwibro carries the original subject and motion into its checks and keeps the existing file in view."],
+        ["Hinged panel", "The offline panel swings about one fixed edge. A native button opens and closes it, with keyboard support and reduced motion. The kit creates a new HTML file and uses the workspace preview."],
         ["Exact answers", "Standalone arithmetic and unit conversions use the calculator directly. Longer problems can include code-computed values in context. The physics reference supplies formulas and assumptions for supported topics."],
       ],
     },
@@ -1246,6 +1247,162 @@ const STOPS = [
   },
 ];
 
+// The lights illustrate one layer's routing for successive tokens. The cycle
+// is independent of the server's output and uses no conversation data.
+function expertRouting(root, bank) {
+  const exact = bank?.experts_after >= 1 && bank.experts_after <= 128;
+  const count = exact ? bank.experts_after : 12;
+  const used = exact ? bank.top_k_after : 3;
+  const columns = Math.min(16, count);
+  const width = Math.min(25, 400 / columns);
+  const columnsStart = (W - columns * width) / 2;
+  const top = 106;
+  box(root, 96, 50, 90, 38, "Token");
+  const router = box(root, 334, 50, 150, 38, "Layer router", "hw-node-tan");
+  root.append(
+    s("path", { class: "hw-line", d: "M141 50h118" }),
+    s("path", { class: "hw-line", d: "M334 69V88H240V100" }),
+    s("path", { class: "hw-arrow", d: "M236 94l4 6 4-6" }),
+  );
+  const pulse = s("circle", { r: 5, class: "hw-dot" });
+  root.append(pulse);
+  const experts = Array.from({ length: count }, (_, index) => {
+    const tile = s("rect", { class: "hw-tile", x: columnsStart + (index % columns) * width + 2.5,
+      y: top + Math.floor(index / columns) * 16, width: width - 5, height: 12, rx: 3 });
+    root.append(tile);
+    return tile;
+  });
+  const label = exact ? `${used} of ${count} experts selected in this layer` : "The router selects a subset of experts";
+  text(root, W / 2, 258, label, "hw-t-big");
+  text(root, W / 2, 276, "Illustrative token routing");
+  let shown = -1;
+  return {
+    duration: 8,
+    still: 2.6,
+    draw(t) {
+      const step = Math.floor(t / 2);
+      const local = t % 2;
+      const travel = span(local, 0.05, 0.5);
+      at(pulse, mix(146, 254, travel), 50);
+      fade(pulse, during(local, 0.03, 0.54, 0.12));
+      on(router, local >= 0.5);
+      const selection = local >= 0.5 ? step + 1 : 0;
+      if (selection === shown) return;
+      shown = selection;
+      const start = (step * 5) % count;
+      const stride = Math.floor(count / used);
+      const selected = new Set(Array.from({ length: selection ? used : 0 }, (_, index) => (start + index * stride) % count));
+      experts.forEach((expert, index) => on(expert, selected.has(index)));
+    },
+  };
+}
+
+function packSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
+  if (bytes >= 1e6) return `${fmt(Math.round(bytes / 1e6))} MB`;
+  return `${fmt(bytes)} bytes`;
+}
+
+function nativeStops(mind) {
+  const bank = mind.expert_bank;
+  const feedForward = mind.feed_forward;
+  const known = Boolean(mind.base);
+  const gemma = /^google\/gemma-4-26b-a4b-it$/i.test(mind.base || "");
+  const sparse = Boolean(bank || gemma);
+  const model = gemma ? "Gemma 4 26B A4B" : mind.base || "Native Kiwi Mind";
+  const source = mind.base || "";
+  const caps = mind.capabilities || {};
+  const checked = caps.tools === true;
+  const context = checked && Number.isSafeInteger(mind.ctx) && mind.ctx > 0 ? fmt(mind.ctx) : "";
+  const disk = checked ? packSize(mind.bytes) : "";
+  const adapterTasks = checked ? mind.task_adapter?.tasks ?? [] : [];
+  const modelRows = [
+    ...(known ? [["Base model", source]] : []),
+    ...(mind.architecture ? [["GGUF architecture", mind.architecture]] : []),
+    ...(bank ? [["Expert bank", `${bank.experts_after} stored per layer, ${bank.top_k_after} selected per token.`],
+      ["Starting architecture", `${bank.experts_before} stored per layer, ${bank.top_k_before} selected per token.`]] : []),
+    ...(bank?.width_after ? [["Expert intermediate width", `${bank.width_after} channels per expert, from ${bank.width_before}.`]] : []),
+    ...(checked && feedForward ? [["Feed-forward width",
+      `${fmt(feedForward.width_after)} channels per layer, reduced from ${fmt(feedForward.width_before)} across ${fmt(feedForward.layers)} layers.`]] : []),
+    ...(checked && Number.isSafeInteger(mind.training_steps) && mind.training_steps > 0 ?
+      [["Trunk training", `${fmt(mind.training_steps)} cumulative optimizer steps recorded in the trunk.`]] : []),
+    ...(adapterTasks.length ? [["Task LoRA", adapterTasks.includes("*") ?
+      "The checked pack registers an adapter for chat. Utility requests use the trunk."
+      : `The checked pack registers an adapter for ${adapterTasks.join(", ")}. It can switch on per request.`]] : []),
+    ...(checked && mind.mtp === true ? [["Draft decoding",
+      "On a supported CPU runtime, the draft head proposes up to two tokens at a time. Kiwi Mind verifies each proposal."]] : []),
+    ...(caps.tools ? [["Function calling", "The model's chat template sends structured calls to Kiwibro. The app checks the tool name, arguments and permissions."]] : []),
+    ...(mind.vision ? [["Vision", "The matching vision projector lets the same model read attached images."]] : []),
+    ...(caps.thinking ? [["Reasoning", caps.reasoning_effort ?
+      "The runtime can change reasoning effort for a request." : "The runtime can turn thinking on or off for a request."]] : []),
+  ];
+  const configuration = {
+    "The big picture": {
+      tech: { model: known ? [["Kiwi Mind", `${model}, served through its native chat template.`]] : [] },
+    },
+    "Kiwi Mind": {
+      question: mind.usable ? "What runs Kiwi Mind here?" : "What will run Kiwi Mind here?",
+      lines: !checked ? "Kiwi Mind runs locally from a GGUF pack. Its model and capabilities appear here once its files are verified."
+        : sparse ? `${model} has a bank of [[experts]] in each routed layer. The learned router chooses which experts contribute to each token. The same model reads your message, makes tool requests and writes the answer.`
+        : `${model} runs through its native chat template. The same model reads your message, makes tool requests and writes the answer.`,
+      fact: disk ? `The verified pack occupies ${disk} on disk.` : "The Models panel shows the pack's installation status.",
+      tech: { model: gemma ? [...modelRows, ["Shared expert", "Gemma also uses a shared expert. The figure shows the routed bank in one layer."]] : modelRows, app: [
+        ["Local runtime", "llama.cpp serves Kiwi Mind on an authenticated loopback address."],
+        ["Pack verification", "The manifest lists the checksums of the weights, any vision projector and any task adapter."],
+        ...(mind.reason ? [["Runtime status", mind.reason]] : []),
+      ] },
+      build: sparse ? (svg) => expertRouting(svg, bank) : bigPicture,
+    },
+    "The model file": {
+      lines: "A model is billions of numbers called [[weights]]. [[Quantization]] stores each one with fewer bits, like rounding a smooth curve to steps. The figure illustrates rounding and the size of those numbers. [[GGUF]] is the file format that holds the packed weights.",
+      fact: disk ? `The verified files occupy ${disk} on disk, including any projector in the pack.` : "The manifest records the size and SHA-256 of every file in the pack.",
+      tech: { model: mind.quant ? [["Installed quantization", mind.quant]] : [],
+        app: [["Load", "When you open the app, Kiwi Mind can load its weights in the background. With automatic tool selection, it waits for your request before reading the prompt."]] },
+    },
+    "Context window": {
+      lines: "Kiwi Mind reads a window of [[tokens]] at a time. As the window fills, Kiwibro keeps the current request and makes room among older turns. A large backlog can be shortened using excerpts from the saved chat.",
+      tech: { model: context ? [["Context length", `The pack is configured for ${context} tokens.`]] : [],
+        app: [
+          ["Compaction", "By default, Kiwi Mind summarizes a small group of older messages. When several summaries would be needed, Kiwibro selects short quotations and labels each with its speaker and step."],
+          ["Recall", "The complete chat stays in the local database. Kiwibro retrieves relevant earlier passages when you ask about them."],
+        ] },
+    },
+    "KV cache": {
+      lines: "The runtime can reuse work for the beginning of a prompt when it matches a cached prefix. Kiwibro keeps stable instructions and the tool list at the beginning. Turn-specific context, such as matching memories and the clock, stays near the current message.",
+      fact: "llama.cpp reports the prompt tokens served from the cache when its runtime supplies timings.",
+      tech: { model: [["Attention state", "The KV cache stores keys and values for prompt tokens the runtime has read."]],
+        app: [["Shared model", "Chat and utility requests share a single local copy of the model."]] },
+    },
+    "Tools": {
+      tech: { model: [["Function calling", "The native chat template returns tool names and structured arguments."]] },
+    },
+    "Ready parts": {
+      tech: { model: [["Component tool", "For a detailed request that names one new hinged panel, the model can select the kit in one short tool call. KiwiBro fills the requested fields and checks the preview."]] },
+    },
+    "Knowledge base": {
+      tech: { model: [["Reference text", "A relevant local passage gives the model facts, formulas and assumptions it can use when answering."]] },
+    },
+    "Checked answers": {
+      tech: { model: [["Sources", "The candidate receives the passages and tool results Kiwibro collected for this turn."]] },
+    },
+    "Memory and notes": {
+      fact: "Private chats keep their own local transcript and skip saving memories or notes.",
+      tech: { model: [["Structured extraction", "The same local model proposes memory operations in a JSON schema."]] },
+    },
+  };
+  return STOPS.filter((stop) => !["Training data", "Training", "Adapters"].includes(stop.title))
+    .map((stop) => {
+      const update = configuration[stop.title];
+      return update ? { ...stop, ...update, tech: { ...stop.tech, ...update.tech } } : stop;
+    });
+}
+
+const NATIVE_TERMS = {
+  "Kiwi Mind": "The primary model Kiwibro runs on this computer.",
+  experts: "Feed-forward networks inside a mixture-of-experts layer. The learned router selects a few for each token.",
+};
+
 // Plain definitions of the terms that a stop teaches, shown as a hover title on the term.
 const TERM_NOTES = {
   "Kiwi Mind": "Kiwibro's own model: Spark X2.6 4B, trained on Kiwibro's conversations and squeezed to about 3 bits per weight.",
@@ -1288,11 +1445,11 @@ function techBlock(tech) {
   ]);
 }
 
-function withTerms(line) {
+function withTerms(line, terms) {
   return line.split(/(\[\[.+?\]\])/).map((part) => {
     if (!part.startsWith("[[")) return part;
     const word = part.slice(2, -2);
-    return el("b", { class: "how-term", text: word, title: TERM_NOTES[word] });
+    return el("b", { class: "how-term", text: word, title: terms[word] || TERM_NOTES[word] });
   });
 }
 
@@ -1397,7 +1554,7 @@ function senseBench() {
 /* The panel                                                                  */
 /* -------------------------------------------------------------------------- */
 
-export function createHowView({ dialog }) {
+export function createHowView({ dialog, getMind = () => null }) {
   const body = dialog.querySelector("#how-body");
   const stillOnly = window.matchMedia("(prefers-reduced-motion: reduce)");
   let index = 0;
@@ -1406,6 +1563,8 @@ export function createHowView({ dialog }) {
   let origin = 0;
   let paused = false;
   let built = false;
+  let stops = STOPS;
+  let nativeKey = null;
   let steps = [];
   let figure = null;
   let copy = null;
@@ -1442,8 +1601,8 @@ export function createHowView({ dialog }) {
   }
 
   function go(next) {
-    index = Math.min(STOPS.length - 1, Math.max(0, next));
-    const stop = STOPS[index];
+    index = Math.min(stops.length - 1, Math.max(0, next));
+    const stop = stops[index];
     steps.forEach((button, which) => {
       button.setAttribute("aria-current", which === index ? "step" : "false");
       button.classList.toggle("is-seen", which < index);
@@ -1455,7 +1614,7 @@ export function createHowView({ dialog }) {
     clear(copy);
     copy.append(
       el("h3", { class: "how-question", text: stop.question }),
-      el("p", { class: "how-lines" }, withTerms(stop.lines)),
+      el("p", { class: "how-lines" }, withTerms(stop.lines, nativeKey ? NATIVE_TERMS : TERM_NOTES)),
       el("p", { class: "how-fact" }, [el("span", { class: "how-fact-tag", text: "In Kiwibro" }), stop.fact]),
     );
     if (stop.tech) copy.append(techBlock(stop.tech));
@@ -1465,7 +1624,7 @@ export function createHowView({ dialog }) {
       extra.start();
     }
     prevButton.disabled = index === 0;
-    nextButton.disabled = index === STOPS.length - 1;
+    nextButton.disabled = index === stops.length - 1;
     copy.parentElement.scrollTop = 0;
     origin = performance.now();
     run();
@@ -1473,7 +1632,7 @@ export function createHowView({ dialog }) {
 
   function build() {
     built = true;
-    steps = STOPS.map((stop, which) => {
+    steps = stops.map((stop, which) => {
       const button = el("button", { class: "how-step", type: "button" }, [
         el("span", { class: "how-step-n", text: String(which + 1) }),
         el("span", { class: "how-step-name", text: stop.title }),
@@ -1506,7 +1665,7 @@ export function createHowView({ dialog }) {
   }
 
   dialog.addEventListener("keydown", (event) => {
-    if (event.target.closest("input, textarea")) return;
+    if (!built || event.target.closest("input, textarea")) return;
     if (event.key === "ArrowRight") go(index + 1);
     else if (event.key === "ArrowLeft") go(index - 1);
     else return;
@@ -1524,12 +1683,38 @@ export function createHowView({ dialog }) {
     run();
   });
 
+  function syncModel() {
+    const mind = getMind();
+    if (!mind) {
+      if (!built) {
+        const text = mind === undefined ? "Checking the installed Kiwi Mind pack…" : "Kiwi Mind details are unavailable.";
+        body.replaceChildren(el("p", { class: "how-lines", role: "status", text }));
+      }
+      return false;
+    }
+    const nextKey = mind?.engine === "native-gguf" ? JSON.stringify([
+      mind.usable, mind.reason, mind.base, mind.architecture, mind.quant, mind.ctx, mind.bytes,
+      mind.capabilities, mind.vision, mind.expert_bank, mind.feed_forward, mind.training_steps, mind.task_adapter, mind.mtp,
+    ]) : null;
+    if (built && nextKey === nativeKey) return false;
+    const previous = stops[index]?.title;
+    const restoreTopicFocus = steps.includes(document.activeElement);
+    nativeKey = nextKey;
+    stops = nextKey ? nativeStops(mind) : STOPS;
+    index = Math.max(0, stops.findIndex((stop) => stop.title === previous));
+    build();
+    if (restoreTopicFocus) steps[index].focus();
+    return true;
+  }
+
   return {
     open() {
-      if (!built) build();
+      syncModel();
       openSheet(dialog);
-      go(index);
+      if (built) go(index);
     },
-    refreshIfOpen() {},
+    refreshIfOpen() {
+      if (dialog.open && syncModel()) go(index);
+    },
   };
 }

@@ -4,6 +4,17 @@ All notable changes to Kiwibro are documented here.
 
 ## [Unreleased]
 
+- Native packs can declare a checksum-bound speculative draft (`dflash`, `dflash2`, `eagle3` and related types). Kiwibro starts without the draft when the server fails with it and reports its state in `GET /api/mind`.
+- Tool calls in a correction round that only asks for more words are dropped, so a small model cannot rerun finished work and change it.
+- Added `scripts/mind/fit_qwen35.py` for LoRA tuning of Qwen3.5 trunks on the agent curriculum. The Qwen3.5-2B Swift experiment and its measurements are in `docs/MIND-CANDIDATE.md`.
+- Native Kiwi Mind now loads in the background when the app reopens with no helper models installed. Automatic tool selection waits for the user's request before prefilling.
+- Long native chats use source-labelled excerpts when older messages would take several model calls to summarize. The app keeps the active tool exchange together and can retrieve exact earlier details from the full local transcript.
+- Native Kiwi Mind keeps the prompt it has read. Its one slot holds the tool block and the thinking switch at the top of the prompt, and a request that changed either read all ~3,200 tokens again (96 s and 112 s before the first word on the laptop CPU). Kiwibro now tracks what the slot holds: Think on `auto` keeps the switch of a warm model unless reading again is cheap (a working turn may still turn unasked thinking off), and small talk keeps the tool block with tools switched off for that reply. In a live replay the working turn after a greeting reused 97 % of its prompt, against 0 % before, and a personal note that had taken 121.7 s was answered in 24.6 s.
+- Scheduled prompts. The new `schedule` tool keeps a prompt with a time (`in 20 minutes`, `at 09:00`, `every 2 hours`, `daily at 09:00`, `every Monday at 09:00`, or a date) and Kiwibro runs it in the chat it was asked in, one at a time and never while a reply is being written, with a desktop notice when the answer is there. A scheduled run cannot ask for approval and cannot create or change scheduled prompts. `GET /api/schedules` lists them; `PATCH` and `DELETE /api/schedules/<id>` pause, resume and remove one.
+- The trained memory expert now also works beside the native Kiwi Mind engine. Memory notes are written by the 0.6B expert on two CPU threads and no longer take the main model's only slot, and the expert waits while the main model is answering. Models can download it with the native pack installed (`POST /api/mind/download?target=memory`), and `GET /api/mind` and `/health` report it.
+- A sum that a turn itself wrote into a file or a command is no longer enforced as the answer. Asked to "create quiet.py with the line `x = 41 + 1`, run it and say what it printed", Kiwibro used to correct the model towards "42", and the reply then reported output the program never printed.
+- The `component` tool keeps its undo copies in the running app's own data folder. It used the default folder, so an instance started with `KIWIBRO_DATA_DIR` (and the tests) wrote undo records into the user's real data. The test suite now points the default data folder at a throwaway one before Kiwibro is imported, which also stops test tasks from landing in the real `tasks.json`.
+
 ## [3.1.0] — 2026-11-16
 
 - Kiwi Mind manages three independently verified model packs. Spark X2.6 4B keeps its

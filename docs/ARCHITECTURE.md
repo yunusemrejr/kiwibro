@@ -117,7 +117,7 @@ kiwibro/
 │   ├── remote.py             # SSH remote hosts: run, upload, download
 │   ├── workspaces.py         # per-conversation working folders
 │   ├── components.py         # the component library: search, show, use
-│   ├── components/library/   # 77 kits and recipes, one folder each (plain data)
+│   ├── components/library/   # 78 kits and recipes, one folder each (plain data)
 │   ├── knowledge.py          # the knowledge base: a read-only reference, searched by code
 │   ├── knowledge/base/       # 24 topic files of short entries (plain Markdown)
 │   │   # safety
@@ -368,7 +368,8 @@ loader and a render node are present (`runtime.wants_vulkan`), otherwise the CPU
     two chat turns moved the chat's state out and back (with a small cache it was lost: a full
     3.5k-token re-read). Kept in place, when the KV pool is full llama.cpp purges the least
     recently used idle slot, which was the background one in testing.
-  - Adapters (§4.5) add `--lora <file>` and `--lora-init-without-apply`.
+  - Task adapters (§4.5) load at startup. Native Kiwi Mind registers a checksummed
+    adapter for its exact trunk and uses `--lora-scaled <file>:0` to set the server default.
 - **GPU offload.** On a GPU build with acceleration on, `--gpu-layers auto` puts every layer that
   fits on the GPU (`999` on builds without `--fit`). With acceleration off (`direct_gpu: off`),
   a GPU build gets `--device none`.
@@ -445,6 +446,20 @@ parallel slot (4 by default); a background request in between did not evict a ch
   switch near the top, so a turn keeps one decision for all its rounds and `auto` only changes it
   between turns while the prompt is ≤ 1,500 tokens. Non-streaming utility calls (summaries,
   memory, titles, helpers) never think.
+- **One slot, one prompt top** (native Kiwi Mind). The native server runs one slot, and with the
+  vision part loaded llama.cpp keeps no RAM prompt cache, so the slot holds exactly one prompt.
+  The template renders the tool block and the thinking switch at its top: a request that changes
+  either reads the whole prompt again (measured on the laptop CPU with a 3.2k-token top: 96 s and
+  112 s before the first word). `PrefixTracker.hold` records the top the slot holds (tool block,
+  switch, server pid) after a warm-up and after each finished reply; it is forgotten when a
+  request starts, when a utility call uses the model, after 25 minutes or when the server is
+  another process. Whatever finished last holds the slot. While the slot holds a turn's top:
+  - `auto` counts the tool block in what a switch would read again, against 1,500 tokens or ten
+    seconds of the machine's measured reading speed (`SpeedBook.switch_limit`). On a slow CPU a
+    warm model keeps its switch; a turn that offers tools may still turn unasked thinking off,
+    because that thinking is paid in every round. `on` and `off` stay absolute.
+  - a turn that offers no tools (small talk) sends the held catalog with `tool_choice: "none"`
+    and takes no call from the reply, so the next working turn finds its tool block in place.
 - **Telemetry.** `done.inference` reports `ttft_ms`, `tokens_per_s`, the reused prompt tokens
   (`PrefixTracker`, an estimate; the exact figures come from llama.cpp's timings where present)
   and whether the turn thought; the UI shows it as one quiet line under the reply. Time to first
@@ -658,10 +673,14 @@ Traits are read over the last `TRAIT_DAYS` (30) days.
 Kiwi Mind is the model every chat runs on. The user never selects, loads or switches
 anything in it; the model picked in the header is a helper for it.
 
-This section describes Kiwi Mind 3.0. Packs before 3.0 run on an older engine, described
-at the end under "Packs before 3.0".
+The desktop and CLI start the native Gemma 4 E4B build. Its checked trunk, image projector,
+and draft head live in `<data>/mind/candidate/`. One managed llama.cpp process serves chat,
+tool calls, vision, and memory requests. The app retains source-labelled transcript excerpts
+as the active context fills. [Native pack, training, and verification](MIND-CANDIDATE.md)
 
-### The model
+### Archived Kiwi Mind 3.0 architecture
+
+The following describes the earlier archived stack. [Archived model files](https://huggingface.co/yunusemrejr/kiwimind/tree/archive-spark-qwen-3.1)
 
 - **Base.** Spark X2.6 4B (Apache-2.0, `XHToken/Spark-X2.6-4B` on Hugging Face): 36
   transformer blocks, width 2,560, vocabulary 131,072. The release is text only. Every
@@ -745,7 +764,9 @@ at the end under "Packs before 3.0".
 - **Images.** A pack with vision layers answers pictures itself, under `see`. Without them,
   a picture goes to a helper that can see.
 - **Utility work.** The memory extractor marks eligible jobs with
-  `little.background("memory")`. The trained memory expert is preferred for these jobs.
+  `little.background("memory")`. The trained memory expert is preferred for these jobs, with
+  the native engine too: the main model has one slot, and a memory pass on it would replace the
+  chat's prompt there. The expert waits while the main model is answering.
   Summaries and other utility jobs use the active main model or the selected external helper.
 - **API.** `GET /api/mind` reports `usable`, `installed`, `version`, `bytes`, `engine`
   (`"llama"` or `"wasm"`), `vision`, `node` (null for a 3.x pack), the state of the host,
@@ -1051,6 +1072,24 @@ Follow-up searches are completed before they run (`research.anchor_query`): a qu
 points at something ("how old is he") gets the subject the conversation is about added, when the
 subject is named in earlier messages.
 
+### Scheduled prompts (`schedule.py`)
+
+The `schedule` tool (actions `add`, `list`, `remove`, `pause`, `resume`; it asks before it changes
+anything) stores a prompt with a time: `in N minutes|hours`, `at HH:MM`, `YYYY-MM-DD HH:MM`,
+`every N minutes|hours` (five minutes at least), `daily at HH:MM`, `every WEEKDAY at HH:MM`.
+`ScheduleStore` keeps at most 50 entries of up to 2,000 characters in `schedules.json` in the data
+folder, written atomically. `ScheduleRunner` looks every 30 seconds and runs the oldest due entry
+as an ordinary turn in the conversation that created it (`AgentManager.run_scheduled`; if that
+chat was deleted, in a new one with the same privacy), one at a time and only while no reply is
+being written and the window has not been closed. The first line
+of the answer goes out as a desktop notice. An entry that came due while Kiwibro was closed runs
+once after the start; one that is more than a day late is moved to its next time instead.
+
+A scheduled turn runs with nobody there to approve it: a call that would ask for approval is
+refused with a result that says so, and the `schedule` tool itself is refused, so a scheduled
+prompt cannot create or change scheduled prompts. `GET /api/schedules` lists the entries;
+`PATCH` and `DELETE /api/schedules/<id>` pause, resume and remove one.
+
 ### Tool-call pipeline for small models
 
 Small (1–4B, heavily quantised) models are the design target, so every call passes a
@@ -1302,8 +1341,8 @@ use it, blanks, next step) and, for a kit, a `files/` tree.
 - **Kinds.** A *kit* is a set of starter files whose contents and names may carry
   `{{blank}}` placeholders; a *recipe* is a list of proven steps written in terms of
   Kiwibro's own tools.
-- **Areas.** 77 components: `web/` (page, site, form, app shell, PWA, Flask API, FastAPI
-  service, 3D scene, music loop), `ui/` (dashboard, data table, chart, flowchart, dialog and toast, navigation, settings,
+- **Areas.** 78 components: `web/` (page, site, form, app shell, PWA, Flask API, FastAPI
+  service, 3D scene, hinged panel, music loop), `ui/` (dashboard, data table, chart, flowchart, dialog and toast, navigation, settings,
   gallery, and a UI review recipe), `code/` (Python CLI and package, terminal app with curses, Node CLI and server, C
   program, SQLite store, API client, scraper, Docker files, test starters, and recipes to
   fix a bug, add a feature, refactor, review, explain a project and repair failing tests),
@@ -1346,7 +1385,9 @@ picture, a kit notice left on the screen. Code now looks before the turn ends.
   plain sentences with no example values; the picture is compared with a second one two seconds
   later; in goal mode a phone-width render and a yes/no question to the vision model are added.
   Without Chrome the look says so and is not counted against the page.
-- **The loop.** `_look_or_review` runs at the point where a turn would end. `Pages` (in
+- **The loop.** `_look_or_review` runs at the point where a turn would end. Native Kiwi Mind
+  can also inspect a single newly written workspace page immediately when requested and allowed.
+  `Pages` (in
   `pageloop.py`) holds the pages the turn wrote; a stylesheet or script next to one makes it due
   again. A page that is due is looked at; Kiwibro says its own constant lines (`prompts.LOOK_*`)
   around the look; with problems, the verdict opens the model's next message, so the prompt keeps

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -18,7 +20,8 @@ from typing import Any, Callable, Iterator
 
 from . import (
     adapters, autofacts, checkpoints, components, compute, config, connectivity, delegate, directives, guard, guidance, inference, grounding, knowledge, ledger, library, lookfirst, pagecheck, pageloop, plan, prompts, reactions, readings, recall, research, safety,
-    preview, sessions, shape, specialists, steer, syntaxcheck, terms, textfacts, toolcall, tools, weather, workspaces, safemode,
+    preview, sessions, shape, specialists, steer, syntaxcheck, terms, textfacts, toolcall, tools, weather, workspaces, safemode, media,
+    visual_action, visual_brief,
 )
 from .context import (
     COMPACT_TRIGGER, ContextEngine, PreparedContext, build_llm_messages, combine_system_prompt, compute_budget,
@@ -57,6 +60,8 @@ TOOLS_SHARE_MAX = 0.35
 USER_MESSAGE_SHARE = 0.4
 # Reply cap while a planned document is still unwritten (thinking + the whole file in one call).
 WRITE_ROUND_MAX_TOKENS = 6144
+DIRECT_IMAGE_ENV = "KIWIBRO_NATIVE_DIRECT_IMAGE"
+DIRECT_IMAGE_TOKENS = 1280  # pinned Gemma 4 projector allows 1,120 image tokens, plus template overhead
 WRITE_RETRY_MAX_TOKENS = 2600
 WRITTEN_NOTE_MIN_CHARS = 40  # a reply shorter than this is a remark, not the note that was asked for
 LATE_NOTE_PASSES = 2  # times a turn that is over answers the steering notes that arrived after its last reply
@@ -77,6 +82,44 @@ class ConversationNotFound(Exception):
 _LEADING_NOISE = re.compile(
     r"^(?:(?:please|pls|kindly|hey|hi|hello|ok|okay|so|now|just)\b[\s,]+)+", re.IGNORECASE
 )
+_MODEL_PART = r"[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*"
+_MODEL_LABEL = r"(?:the\s+)?(?:exact\s+)?(?:helper|model)\s+"
+_NAMED_DELEGATE = re.compile(
+    rf"^(?:only\s+)?(?:ask|delegate\s+(?:only\s+)?to|use(?=\s+(?:only\s+)?{_MODEL_LABEL}))"
+    rf"\s+(?:only\s+)?(?P<label>{_MODEL_LABEL})?"
+    rf"(?P<quote>[\x60\"“'])?(?P<model>{_MODEL_PART}(?:/{_MODEL_PART})?(?:[@:]{_MODEL_PART})?)"
+    r"[\x60\"”']?(?=\s|[,.;:!?]|$)",
+    re.IGNORECASE,
+)
+_DELEGATE_UNAVAILABLE = r"if\s+[^?!,;\n]{0,120}?\b(?:unavailable|not (?:available|installed)|fails?)\b"
+_DELEGATE_CHOICE = (
+    rf"(?:[\x60\"“']?{_MODEL_PART}/{_MODEL_PART}(?:[@:]{_MODEL_PART})?[\x60\"”']?|"
+    rf"[\x60\"“']{_MODEL_PART}[\x60\"”']|"
+    r"(?:(?:another|a different|any|an available)\s+(?:(?:available|installed|local)\s+)*|"
+    r"(?:the|my)\s+(?:selected|configured|default)\s+)(?:helper|model)\b)"
+)
+_DELEGATE_ALTERNATIVE = rf"(?:use|try|ask|fall back to|delegate to)\s+{_DELEGATE_CHOICE}"
+_DELEGATE_FALLBACK = re.compile(
+    rf"^\s+or\s+(?:{_DELEGATE_ALTERNATIVE}|{_DELEGATE_CHOICE})|"
+    rf"(?:^|\n|(?<=[,.!?;])\s+)(?:but\s+)?"
+    rf"(?:(?:otherwise|{_DELEGATE_UNAVAILABLE})[,\s]+(?:then\s+)?(?:you\s+(?:can|may)\s+)?{_DELEGATE_ALTERNATIVE}"
+    rf"|{_DELEGATE_ALTERNATIVE}\s+{_DELEGATE_UNAVAILABLE}|you\s+(?:can|may)\s+{_DELEGATE_ALTERNATIVE})",
+    re.IGNORECASE,
+)
+
+
+def _named_delegate(message: str) -> str | None:
+    """An exact model in a direct delegation request, unless the user allows a fallback."""
+    request = _REQUEST_PREFIX.sub("", _LEADING_NOISE.sub("", message.lstrip()))
+    match = _NAMED_DELEGATE.match(request)
+    if match is None:
+        return None
+    model = match["model"]
+    if "/" not in model and not match["quote"] and not (match["label"] and re.search(r"[\d_@:-]", model)):
+        return None
+    return None if _DELEGATE_FALLBACK.search(request[match.end():]) else model
+
+
 _FILLER_PREFIX = re.compile(
     r"^(?:there\s+(?:has|have)\s+been|there\s+(?:is|are|was|were)|what(?:'s|\s+is)?\s+"
     r"(?:happened|happening|going\s+on)(?:\s+(?:yesterday|today|recently|lately|this\s+week"
@@ -303,6 +346,183 @@ def _directives_note(db: Database, conversation_id: str) -> str:
 
 # Always offered in text-protocol mode: deterministic helpers small models need most.
 _TEXT_MODE_EXTRA = ("calculate", "doc_search", "doc_read")
+_NATIVE_TEXT = frozenset({
+    ".md", ".markdown", ".txt", ".text", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml",
+    ".xml", ".ini", ".toml", ".log", ".py", ".js", ".ts", ".sh", ".html", ".htm",
+})
+_LITERAL_FIELD = r"[A-Za-z][A-Za-z0-9_-]*(?:[ \t]+[A-Za-z0-9][A-Za-z0-9_-]*)*"
+_NATIVE_READ = re.compile(
+    r"""^read\s+(?:(?:the\s+)?file\s+)?(?P<path>\x60[^\x60\n]+\x60|"[^"\n]+"|'[^'\n]+'|[^\s,;]+?)"""
+    r"(?:\s+with\s+(?:the\s+)?(?:file[- ]reading tool|read_file))?"
+    rf"(?:\.\s+reply\s+with\s+(?:only\s+(?:its|the)\s+(?P<field>{_LITERAL_FIELD})|[^.,;!?\n]+))?[.!?]?$",
+    re.I,
+)
+_LITERAL_VALUE_LINE = re.compile(
+    rf"(?P<label>{_LITERAL_FIELD}):[ \t]+(?P<value>[+-]?[A-Za-z0-9]+(?:[ ._-][A-Za-z0-9]+)*)[ \t]*",
+)
+_REPO_INSPECTION = re.compile(
+    r"""^(?:please[ \t]+)?in[ \t]+(?P<quote>[`"']?)(?P<path>(?:\./)?(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+)"""
+    r"(?P=quote),[ \t]+(?:please[ \t]+)?(?:inspect|trace|review)[ \t]+(?P<subject>.+)$",
+    re.I | re.S,
+)
+_REPO_OTHER_ACTION = re.compile(
+    r"(?:^|[.!?;,\n]|\b(?:and|then|also|before|after|to)\b)\s*(?:please\s+)?"
+    r"(?:add|alter|apply|build|change|commit|compile|copy|create|delete|deploy|download|edit|execute|"
+    r"fix|format|generate|implement|install|launch|modify|move|open|patch|publish|push|refactor|remove|rename|"
+    r"replace|rewrite|run|save|send|switch|test|update|upload|write)\b",
+    re.I,
+)
+_REPO_LIST_REFUSAL = re.compile(
+    r"\b(?:do not|don['’]t|never|skip|without)\s+(?:list(?:ing)?|scan(?:ning)?|inventory|open(?:ing)?)\b|"
+    r"\b(?:only\s+(?:read|inspect)|(?:read|inspect)\s+only)\b",
+    re.I,
+)
+_REPO_SHARED_SOURCE = re.compile(
+    r"(?:^|[.,!?;\n]|\b(?:and|then)\b)\s*(?:please\s+)?(?:read|inspect|trace)\b"
+    r"[^.!?;\n]{0,80}\b(?:shared|common|imported)\b"
+    r"[^.!?;\n]{0,50}\b(?:implementation|definition|module|source|dependency)\b",
+    re.I,
+)
+_REPO_READ_REFUSAL = re.compile(
+    r"\b(?:do not|don['’]t|never|skip|without)\s+(?:read\w*|inspect\w*|follow\w*|trac\w*)\b|"
+    r"\b(?:only\s+(?:if|once|when|after)|unless|until|ask\s+(?:me|first)|wait\s+for\s+(?:me|my approval))\b",
+    re.I,
+)
+_DOTTED_PYTHON_MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", re.ASCII)
+_RENDER_REQUEST = re.compile(
+    r"(?:^|[.!?;\n]|\b(?:and|then)\b)\s*(?:please\s+)?(?:"
+    r"use\s+`?look_at_page`?\s+to\s+(?:check|verify|inspect)\b|"
+    r"(?:check|verify|inspect|look at)\s+(?:the\s+)?(?:phone\s+preview|saved\s+render|rendered\s+(?:page|output)|"
+    r"render\s+of\s+the\s+(?:page|file)|saved\s+page\s+(?:(?:using|with)\s+`?look_at_page|in\s+the\s+browser))\b)",
+    re.I,
+)
+_CODE_FENCES = re.compile(r"```.*?(?:```|\Z)", re.S)
+_COMMAND_CWD = re.compile(r"in[ \t]+(.+)|with[ \t]+(.+)[ \t]+as[ \t]+the[ \t]+working[ \t]+directory", re.I)
+_RENDER_REFUSAL = re.compile(
+    r"\b(?:do not|don['’]t|never|skip|without)\b[^.!?;\n]{0,80}\b(?:check\w*|verif\w*|inspect\w*|"
+    r"look\s+at|render\w*|preview\w*|look_at_page)\b", re.I,
+)
+_PAGE_REPLY_REQUEST = re.compile(
+    r"\b(?:tell me|let me know|give me|reply with)\b|\?|"
+    r"(?:^|[.!?;\n]|\b(?:and|then)\b)\s*(?:please\s+)?(?:report|reply|answer|explain|summari[sz]e)\b",
+    re.I,
+)
+_REQUESTED_REPEAT = re.compile(r"\b(?:twice|two times|two passes|repeat|again|re-?run|second pass)\b", re.I)
+_GEMMA_TOOL_MARKERS = ("<|tool_call>", "<tool_call|>")
+_NATIVE_LITERAL_REPLY = re.compile(
+    r"(?:please[ \t]+)?(?:answer|reply|respond|say|output)[ \t]+(?:with[ \t]+)?"
+    r"(?:in[ \t]+)?exactly[ \t]+(?:"
+    r"one[ \t]+word:[ \t]+[A-Za-z0-9][A-Za-z0-9_-]{0,63}|"
+    r"`[^`\r\n]{1,128}`|\"[^\"\r\n]{1,128}\"|“[^”\r\n]{1,128}”)",
+    re.I,
+)
+_HINGED_PANEL_REQUEST = re.compile(
+    r"(?:please\s+)?(?:create|make|build)\s+(?P<quote>`?)"
+    r"(?P<filename>[a-z0-9][a-z0-9_-]{0,95}\.html?)(?P=quote)\s+as\s+a\s+(?:3d\s+)?"
+    r"hinged\s+panel\s+with\s+a\s+(?P<edge>top|bottom|left|right)(?:-edge)?\s+hinge\.?",
+    re.I,
+)
+_HTML_BUILD_START = re.compile(
+    r"^\s*(?:please\s+)?(?:create|make|build|save|write)\s+[^\r\n]{0,100}?\.html?\b", re.I,
+)
+
+
+def _native_mind(model: str | None, info: dict[str, Any] | None) -> bool:
+    return model == KIWIMIND and (info or {}).get("engine") == "native-gguf"
+
+
+def _direct_image_model(model: str, info: dict[str, Any] | None) -> bool:
+    return bool(_native_mind(model, info) and info and info.get("vision") is True and info.get("arch") == "gemma4")
+
+
+def _literal_read_value(result: ToolResult, field: str, path: str) -> str | None:
+    """Get a single plain value from the checked tool observation, ahead of any plan note."""
+    meta = result.meta or {}
+    if not result.ok or meta.get("lines") != 1 or meta.get("path") != path or meta.get("guard") or meta.get("paged"):
+        return None
+    line = result.content.partition("\n")[0]
+    found = _LITERAL_VALUE_LINE.fullmatch(line) if len(line) <= 160 else None
+    if found is not None and found["label"].lower().split() == field.lower().split():
+        return found["value"]
+    return None
+
+
+def _command_directories(message: str, command: str) -> list[str | None]:
+    """Find directory clauses attached to a literal `Run <command>` instruction."""
+    literal = re.escape(command)
+    pattern = re.compile(
+        rf"(?:^|\r?\n|(?<=[.!?])[ \t]+)[ \t]*(?:(?:\d{{1,2}}[.)]|[-*])[ \t]+)?"
+        rf"(?i:(?:(?:please|then)[ \t]+)*run)[ \t]+"
+        rf"(?:`{literal}`|{literal})(?P<tail>[ \t]+[^\r\n]*?)?(?=\r?\n|[.!?](?:\s|\Z)|\Z)"
+    )
+    directories = []
+    visible = _CODE_FENCES.sub("", message)
+    for match in pattern.finditer(visible):
+        suffix = match["tail"] or ""
+        tail = suffix.strip()
+        folder = _COMMAND_CWD.fullmatch(tail)
+        if folder:
+            directories.append(folder[1] or folder[2])
+        elif tail.lower() == "in":
+            explicit_root = suffix[-1:].isspace() and visible[match.end():].startswith(".")
+            directories.append("." if explicit_root else "")
+        elif not tail:
+            directories.append(None)  # a second, unscoped run makes the omitted cwd ambiguous
+    return directories
+
+
+_FileStamp = tuple[Path, int, int, int, int, int]
+
+
+def _file_stamps(workspace: Workspace, paths: list[str]) -> tuple[_FileStamp, ...]:
+    """Identify current workspace file versions without re-reading their contents."""
+    stamps = []
+    try:
+        for raw_path in paths:
+            path = workspace.resolve(raw_path)
+            info = path.stat()
+            stamps.append((path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    except (SandboxError, OSError, RuntimeError):
+        return ()
+    return tuple(stamps)
+
+
+def _compact_parameters(schema: dict[str, Any]) -> dict[str, Any]:
+    """Keep JSON Schema constraints and argument names, omit argument prose in native Auto."""
+    compact = {name: value for name, value in schema.items() if name != "description"}
+    if isinstance(schema.get("properties"), dict):
+        compact["properties"] = {name: _compact_parameters(item) for name, item in schema["properties"].items()}
+    if isinstance(schema.get("items"), dict):
+        compact["items"] = _compact_parameters(schema["items"])
+    return compact
+
+
+def _texts(value: Any) -> list[str]:
+    """Every text inside a tool call's arguments (the keys are names, not content)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _texts(item)]
+    if isinstance(value, (list, tuple)):
+        return [text for item in value for text in _texts(item)]
+    return []
+
+
+def _native_auto_names(turn: Turn | None) -> set[str] | None:
+    """Scope simple, self-contained turns or retain the usual profile for open-ended work."""
+    if turn is None or turn.goal or turn.attachments or turn.native_unscoped:
+        return None
+    if plan.is_small_talk(turn.message):
+        return set()
+    if turn.plan is None:
+        return set() if turn.reaction is None and _NATIVE_LITERAL_REPLY.fullmatch(turn.message.strip()) else None
+    reads = [step for step in turn.plan.steps if step.kind == "read"]
+    if (not reads or any(step.kind not in {"read", "answer"} for step in turn.plan.steps)
+            or any(step.target is None or step.target.outside or step.target.is_dir
+                   or step.target.path.suffix.lower() not in _NATIVE_TEXT
+                   or not _NATIVE_READ.fullmatch(step.text.strip()) for step in reads)):
+        return None
+    return {"read_file"}
 
 
 def _text_mode_specs(settings: dict[str, Any]) -> list[tools.ToolSpec]:
@@ -317,6 +537,13 @@ def _text_mode_specs(settings: dict[str, Any]) -> list[tools.ToolSpec]:
         if name in tools.TOOL_SPECS and name not in names and tools.permission_mode(settings, name) != "deny"
     ]
     return [tools.TOOL_SPECS[name] for name in names]
+
+
+@dataclass(frozen=True)
+class _DirectImage:
+    url: str = field(repr=False)
+    version: str | None
+    size_bytes: int | None
 
 
 @dataclass
@@ -338,19 +565,30 @@ class Turn:
     has_usage: bool = False
     approval_ids: list[str] = field(default_factory=list)
     finished: bool = False
-    done_sent: bool = False
+    terminal: tuple[str, dict[str, Any]] | None = None
     tool_signatures: dict[str, int] = field(default_factory=dict)
     tool_calls_made: int = 0
     failure_streak: int = 0  # consecutive failed tool calls (loop breaker)
     failing_tools: set[str] = field(default_factory=set)  # the tools that failed in that streak
+    missing_reads: set[Path] = field(default_factory=set)
+    checked_missing_read_folder: bool = False
+    successful_evidence_calls: dict[tuple[Path, str], str] = field(default_factory=dict)
+    evidence_epoch: int = 0
+    repo_scope: Path | None = None
+    visible_repo_reads: set[str] = field(default_factory=set)
+    repo_source_reads: dict[Path, tuple[_FileStamp, str | None]] = field(default_factory=dict)
+    repo_dependency_tried: bool = False
     stream_tail: str = ""  # last streamed text of this request (degeneration guard)
     loop_checked: int = 0  # stream_tail growth since the last (costlier) loop check
     tool_rounds: int = 0
     steering_notes: list[str] = field(default_factory=list)
+    steering_received: bool = False
     attachments: list[dict[str, Any]] = field(default_factory=list)
+    direct_image: _DirectImage | None = field(default=None, repr=False)
     steering_lock: threading.Lock = field(default_factory=threading.Lock)
     system_prompt: str = ""
     turn_context: str = ""
+    prefix_memo: inference.PrefixMemo = field(default_factory=inference.PrefixMemo, repr=False)
     timer: inference.RoundTimer | None = None
     thinking: bool | None = None
     inference: dict[str, Any] = field(default_factory=dict)
@@ -358,7 +596,9 @@ class Turn:
     stream_filter: toolcall.StreamFilter | None = None
     page_limit: int = 8000  # tool outputs longer than this are paged into the library
     nudged: bool = False
-    reserve: int = 0  # prompt tokens the tool schemas take (kept out of the message budget)
+    reserve: int = 0  # tool schemas and any direct image, outside the text message budget
+    native_unscoped: bool = False  # steering can widen a previously narrow tool set
+    native_tool_charge: int = 0  # the native schema charge in the last generation
     reviewed: bool = False  # the one end-of-turn self-check has been offered
     pending_review: str = ""  # checklist nudge for the next round (transient)
     plan: plan.TurnPlan | None = None  # the request's steps, when it has several or names a place
@@ -398,6 +638,7 @@ class Turn:
     sense_checked: int = 0  # sentences of the streaming reply already read
     reaction: Any = None  # reactions.Reaction when the message turns the last answer down
     evidence: list[str] = field(default_factory=list)  # what this turn's tools returned; the answer is checked against it
+    authored: list[str] = field(default_factory=list)  # the texts this turn's tools wrote or ran, spaces removed
     evidence_items: list[dict[str, Any]] = field(default_factory=list)  # search results, for showing them as found
     looked: dict[str, dict[str, Any]] = field(default_factory=dict)  # the figures of this turn's looks at the computer, by tool
     shown_before: str = ""  # the answer the user turned down (a redo lists what was not in it)
@@ -422,6 +663,7 @@ class Turn:
     steering_open: bool = True  # a steering note can still be queued; false once the turn has read its last one
     goal: str = ""  # goal mode (the message started with /goal): the goal, which is also the message the model sees
     goal_help: bool = False  # a bare /goal: answered by Kiwibro itself, no model is asked
+    scheduled: bool = False  # started by the schedule runner: nobody is there to approve a step
     pages: pageloop.Pages = field(default_factory=pageloop.Pages)  # the HTML pages this turn wrote, and their looks
     said_next: str = ""  # Kiwibro's line after a look: it opens the model's next message
     lifted: list[str] = field(default_factory=list)  # files of a finished kit that failed its look and may be changed again
@@ -429,6 +671,10 @@ class Turn:
 
     def emit(self, event: str, data: dict[str, Any]) -> None:
         self.queue.put((event, data))
+
+    def finish(self, event: str, data: dict[str, Any]) -> None:
+        """Stage the terminal frame for publication after the chat becomes available."""
+        self.terminal = (event, data)
 
 
 class AgentManager:
@@ -484,28 +730,34 @@ class AgentManager:
         *,
         attachments: list[dict[str, Any]] | None = None,
         private: bool = False,
+        scheduled: bool = False,
     ) -> Turn:
-        if conversation_id:
-            conversation = self.db.get_conversation(conversation_id)
-            if conversation is None:
-                raise ConversationNotFound(conversation_id)
-        else:
-            conversation = workspaces.create_conversation(
-                self.db, self._settings(), title="New chat", model=model or self._settings().get("model"), private=private
-            )
-            conversation_id = conversation["id"]
-        lock = self._lock_for(conversation_id)
-        if not lock.acquire(blocking=False):
-            raise BusyError(conversation_id)
-        self._turn_activity_at = time.monotonic()
-        self._cancel_memory_extraction()  # a live reply gets the whole CPU
         is_goal, goal = pageloop.parse_goal(message)
-        turn = Turn(
-            conversation_id=conversation_id, message=goal if is_goal and goal else message, requested_model=model,
-            attachments=list(attachments or []), goal=goal, goal_help=is_goal and not goal,
-        )
         with self._locks_guard:
+            # Check global idleness and register the turn under the same lock as interactive starts.
+            if scheduled and self._turns:
+                raise BusyError(conversation_id)
+            if conversation_id and self.db.get_conversation(conversation_id) is None:
+                if not scheduled:
+                    raise ConversationNotFound(conversation_id)
+                conversation_id = None  # its chat was deleted: a new one takes the run, with that chat's privacy
+            if not conversation_id:
+                settings = self._settings()
+                conversation = workspaces.create_conversation(
+                    self.db, settings, title=f"Scheduled: {message[:40]}" if scheduled else "New chat",
+                    model=model or settings.get("model"), private=private,
+                )
+                conversation_id = conversation["id"]
+            lock = self._locks.setdefault(conversation_id, threading.Lock())
+            if not lock.acquire(blocking=False):
+                raise BusyError(conversation_id)
+            turn = Turn(
+                conversation_id=conversation_id, message=goal if is_goal and goal else message, requested_model=model,
+                attachments=list(attachments or []), goal=goal, goal_help=is_goal and not goal, scheduled=scheduled,
+            )
+            self._turn_activity_at = time.monotonic()
             self._turns[conversation_id] = turn
+        self._cancel_memory_extraction()  # a live reply gets the whole CPU
         thread = threading.Thread(
             target=self._run_turn,
             args=(turn,),
@@ -514,6 +766,24 @@ class AgentManager:
         )
         thread.start()
         return turn
+
+    def run_scheduled(self, entry: dict[str, Any]) -> tuple[str | None, str, str] | None:
+        """Run an ordinary turn and drain its events without an HTTP stream."""
+        try:
+            turn = self.start_chat(entry["conversation_id"], entry["prompt"], scheduled=True,
+                                   private=bool(entry.get("private")))
+        except BusyError:
+            return None
+        while turn.queue.get() is not None:
+            pass
+        event, info = turn.terminal or ("error", {})
+        if event == "error":
+            return turn.conversation_id, "", f"failed: {info.get('message') or 'No reply was generated'}"
+        if info.get("aborted"):
+            return turn.conversation_id, "", "failed: Turn stopped"
+        saved = self.db.get_message(turn.last_message_id) if turn.last_message_id else None
+        reply = (saved or {}).get("content", "")
+        return turn.conversation_id, reply, "ok" if reply.strip() else "failed: No reply was generated"
 
     def stop(self, conversation_id: str) -> bool:
         with self._locks_guard:
@@ -536,6 +806,7 @@ class AgentManager:
             if not turn.steering_open:  # the turn has read its last note: say so rather than lose this one
                 return False
             turn.steering_notes.append(note[:4000])
+            turn.steering_received = True
         return True
 
     def _drain_steering(self, turn: Turn, *, last: bool = False) -> list[str]:
@@ -545,6 +816,9 @@ class AgentManager:
             notes, turn.steering_notes = turn.steering_notes, []
             if last and not notes:
                 turn.steering_open = False
+        if (notes and turn.model == KIWIMIND and _native_auto_names(turn) is not None
+                and _native_mind(turn.model, self.llm.model_info(turn.model))):
+            turn.native_unscoped = turn.prompt_changed = True
         for note in notes:
             self.db.add_message(
                 turn.conversation_id,
@@ -612,7 +886,7 @@ class AgentManager:
                     data = {**data, "text": "".join(texts)}
                 yield self._frame(event, data)
         finally:
-            if not turn.done_sent:
+            if not turn.finished:
                 turn.abort.set()
 
     # --- worker ------------------------------------------------------------
@@ -632,9 +906,13 @@ class AgentManager:
                 log.exception("turn crashed for %s", turn.conversation_id)
                 self._finish_error(turn, "internal", "Something went wrong while generating the reply.")
         finally:
-            self._show_repeats_again(turn)
-            safemode.commit_turn(self.db, turn)
-            self._cleanup(turn)
+            with turn.steering_lock:
+                turn.steering_open = False
+            try:
+                self._show_repeats_again(turn)
+                safemode.commit_turn(self.db, turn)
+            finally:
+                self._cleanup(turn)
 
     def _show_repeats_again(self, turn: Turn) -> None:
         """The answers left out of this turn's new attempt were fine answers to their own questions: the next
@@ -653,16 +931,13 @@ class AgentManager:
         with self._locks_guard:
             self._turns.pop(turn.conversation_id, None)
             lock = self._locks.get(turn.conversation_id)
-        if lock is not None and lock.locked():
-            try:
+            # Keep each chat's lock object so callers that already hold a reference use the same lock.
+            self._turn_activity_at = time.monotonic()
+            turn.finished = True
+            if lock is not None and lock.locked():
                 lock.release()
-            except RuntimeError:  # pragma: no cover - defensive
-                pass
-        # Lock objects are intentionally kept in memory (one per conversation ever
-        # used). Dropping and recreating them could let two turns race on a chat.
-        self._turn_activity_at = time.monotonic()
-        turn.finished = True
-        turn.done_sent = True
+        if turn.terminal is not None:
+            turn.queue.put(turn.terminal)
         turn.queue.put(None)
 
     def _execute(self, turn: Turn) -> None:
@@ -724,7 +999,10 @@ class AgentManager:
             # meta is contractually the first SSE event: send it before looking at the
             # files (a vision helper can take a while); real context stats follow.
             self._emit_meta(turn, conversation, settings, model=model)
-            self._see_attachments(turn, model, user_message)
+            if self._prepare_direct_image(turn, model, model_info):
+                self._drain_steering(turn)
+            else:
+                self._see_attachments(turn, model, user_message)
         # KV-cache rule: message 0 stays byte-identical across turns so the server
         # reuses the cached prefix; the clock, retrieved memories and directives
         # ride on the newest user message (fixed for the whole turn).
@@ -734,17 +1012,29 @@ class AgentManager:
         # One profile-sized set, identical for every turn and conversation: the tool list
         # renders ahead of all messages, so any change re-prefills them. Its tokens are
         # reserved in the budget so compaction starts before the window overflows.
-        tool_list = self._tool_list(model, settings, model_info)
-        turn.reserve = self._tool_tokens(model, tool_list)
-        self._page_long_message(turn, user_message, model)
         turn.plan = self._plan_for(turn, settings)
+        tool_list = self._tool_list(model, settings, model_info, turn=turn)
+        literal_field = None
+        if (_native_mind(model, model_info) and settings.get("tool_profile") in (None, "auto")
+                and turn.plan is not None and turn.reaction is None and tool_list and _native_auto_names(turn) == {"read_file"}):
+            request = _NATIVE_READ.fullmatch(turn.message.strip())
+            target = turn.plan.steps[0].target
+            if request is not None and target is not None and target.path.suffix.lower() == ".txt":
+                literal_field = request["field"]
+        # The file may answer this exact request by itself. Defer template counting
+        # and any history compaction until the turn actually needs the model.
+        turn.reserve = 0 if literal_field else self._tool_tokens(model, tool_list, model_info)
+        if turn.direct_image:
+            turn.reserve += DIRECT_IMAGE_TOKENS
+        self._page_long_message(turn, user_message, model)
         turn.questions = plan.questions(turn.message) if turn.plan is None else []
         turn.worked = self._worked(turn)
         captured = self._capture_memory(turn, settings)
         turn_context = self._turn_context(turn, settings)
         turn.system_prompt, turn.turn_context = system_prompt, turn_context
         prepared = self.context.prepare(
-            turn.conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=turn.reserve
+            turn.conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=turn.reserve,
+            allow_compaction=literal_field is None, anchor_user_id=turn.user_message_id if turn.direct_image else None,
         )
         # meta is contractually the first SSE event; context follows it.
         if turn.attachments:
@@ -774,21 +1064,30 @@ class AgentManager:
             max_rounds = config.TOOL_ROUNDS_RANGE[1]
 
         answered = self._answer_first(turn, model)
-        scene = self._scene_first(turn, model) if not answered else False
+        scene = self._scene_first(turn, model, native=_native_mind(model, model_info)) if not answered else False
         browsed = self._browser_first(turn) if not (answered or scene) else False
         looked = self._look_first(turn, settings) if not (answered or scene or browsed) else False
         # A question the computer answers is never also a web search: "today" in a question about the
         # user's own disk is no reason to search the web.
         searched = self._search_first(turn, settings) if not (answered or scene or browsed or looked) else False
-        if answered or scene or searched or looked or browsed:
+        read = False
+        if not (answered or scene or browsed or looked or searched):
+            read = (self._native_read_first(turn, settings, model_info, tool_list, literal_field=literal_field)
+                    or self._native_repo_first(turn, model_info, tool_list))
+        if answered or scene or searched or looked or browsed or read:
             self._raise_if_aborted(turn)
             if scene == "ended" or (not scene and turn.reply_text.strip()):  # answered without generation
                 max_rounds = 0
                 self._close_plan(turn, model)
-            else:
+            elif not literal_field and not (read and turn.prompt_changed):
                 prepared = self.context.extend(prepared, turn.conversation_id, model, system_prompt,
                                                turn_context=turn_context)
                 self._emit_context(turn, prepared)
+        if literal_field and max_rounds and not turn.prompt_changed:
+            turn.reserve = self._tool_tokens(model, tool_list, model_info)
+            prepared = self.context.prepare(turn.conversation_id, model, system_prompt, turn_context=turn_context,
+                                            reserve_tokens=turn.reserve)
+            self._emit_context(turn, prepared)
 
         if max_rounds and self.readiness is not None:
             self.readiness.before_turn(
@@ -797,6 +1096,17 @@ class AgentManager:
             )
             self._raise_if_aborted(turn)
 
+        if max_rounds and not (answered or scene or browsed or looked or searched or read):
+            visual = self._native_visual_first(turn, model, prepared, tool_list)
+            if visual == "ended":
+                max_rounds = 0
+                self._close_plan(turn, model)
+            elif visual and not turn.prompt_changed:
+                prepared = self.context.extend(prepared, turn.conversation_id, model, system_prompt,
+                                               turn_context=turn_context)
+                self._emit_context(turn, prepared)
+
+        render_requested = _RENDER_REQUEST.search(_CODE_FENCES.sub("", turn.message))
         for round_index in range(max_rounds):
             self._raise_if_aborted(turn)
             if round_index > 0:
@@ -810,6 +1120,29 @@ class AgentManager:
                     prepared, turn.conversation_id, model, system_prompt, turn_context=turn_context
                 )
                 self._emit_context(turn, prepared)
+            dependency_review = ""
+            dependency = (
+                self._repo_dependency(turn, prepared, tool_list)
+                if round_index > 0 and turn.repo_scope is not None and _native_mind(model, prepared.model_info)
+                else None
+            )
+            if dependency and not turn.steering_received:
+                root, path, can_auto_read = dependency
+                turn.repo_dependency_tried = True
+                if can_auto_read:
+                    self._call_first(turn, "read_file", {"path": path}, automatic_workspace=root)
+                    self._drain_steering(turn)
+                    if turn.prompt_changed:
+                        model, system_prompt, tool_list, text_mode, prepared = self._state_for(turn)
+                    else:
+                        prepared = self.context.extend(prepared, turn.conversation_id, model, system_prompt,
+                                                       turn_context=turn_context)
+                        self._emit_context(turn, prepared)
+                else:
+                    dependency_review = (
+                        f"The verified sources share a local Python import at {path}. Read this "
+                        "implementation using read_file with normal permissions, then answer from the evidence."
+                    )
             turn.emit(
                 "status",
                 {"phase": "thinking", "label": "Thinking" if round_index == 0 else "Working"},
@@ -818,6 +1151,8 @@ class AgentManager:
             turn.partial_reasoning = ""
             spoken = self._speak_next(turn)
             review, turn.pending_review = turn.pending_review, ""
+            if dependency_review and not turn.steering_received:
+                review = "\n".join(filter(None, (review, dependency_review)))
             # The message asks for something a kit makes: Kiwi Mind's first reply is opened as a tool call.
             # Left to choose, it sometimes answered a "make a 3D scene" message with code pasted into the chat.
             result = self._stream_with_recovery(
@@ -828,6 +1163,13 @@ class AgentManager:
                         and (plan.html_artifact_request(turn.message) or self._editing_visual(turn)))
                 ),
             )
+            if review.endswith(plan.ANSWER_ONLY_FOLLOWUP) and result.tool_calls:
+                # The correction only asked for more words. Small models rerun finished work here and
+                # can change it; the tools stay offered so the cached prompt is reused, the calls are dropped.
+                log.info("turn %s round %s: dropped %s tool call(s) on an answer-only correction",
+                         turn.conversation_id, round_index, len(result.tool_calls))
+                result.tool_calls = []
+                turn.nudged = turn.nudged or not result.content.strip()  # the answer given before stands
             if not turn.nudged and toolcall.is_empty_reply(result.content, result.tool_calls):
                 # Small models sometimes stop with an empty reply (most often after tool
                 # results); one transient nudge (never stored) gets them going.
@@ -876,9 +1218,10 @@ class AgentManager:
             turn.partial_reasoning = ""
             if result.content:
                 turn.reply_text += "\n" + result.content
+            native = _native_mind(model, prepared.model_info)
             if not result.tool_calls:
                 if round_index < max_rounds - 1:
-                    outcome = self._look_or_review(turn, model, settings, result.content, assistant_message)
+                    outcome = self._look_or_review(turn, model, result.content, assistant_message, native=native)
                     if outcome == "more":
                         continue
                     if outcome == "ended":
@@ -905,8 +1248,40 @@ class AgentManager:
             turn.truncated_calls = result.finish_reason == "length"
             turn.text_calls = result.text_calls
             refused_before = turn.truncated_writes
-            self._handle_tool_calls(turn, result.tool_calls, settings)
+            written_html: set[str] | None = (
+                set() if native and round_index < max_rounds - 1 and render_requested
+                else None
+            )
+            if native and turn.repo_scope is not None:
+                turn.visible_repo_reads = {
+                    message["tool_call_id"] for message in prepared.messages
+                    if message["role"] == "tool" and message.get("tool_call_id")
+                    and message.get("content") not in (None, "", "[earlier tool output omitted]")
+                }
+            outcomes = self._handle_tool_calls(turn, result.tool_calls, settings, recover_reads=native,
+                                               written_html=written_html)
             self._raise_if_aborted(turn)
+            if native and outcomes and all((outcome.meta or {}).get("repeated_missing_read") for outcome in outcomes):
+                self._say(turn, model, "I stopped after the read retried a path that the workspace reported missing.",
+                          {"checked_by_kiwibro": True}, "missing_read")
+                self._close_plan(turn, model)
+                break
+            if native and outcomes:
+                repo_repeat = not turn.steering_received and all(
+                    (outcome.meta or {}).get("repeated_repo_read") for outcome in outcomes
+                )
+                table_repeat = all((outcome.meta or {}).get("repeated_table_result") for outcome in outcomes)
+                if (repo_repeat or table_repeat) and (
+                    turn.plan is None or all(step.kind == "answer" for step, _ in turn.plan.unmet(turn.reply_text))
+                ):
+                    # A blocked repo repeat contributes no new facts. Reuse the prompt that still
+                    # contains the verified source reads, without appending another tool round.
+                    self._answer_anyway(turn, model, prepared, tool_list if repo_repeat else None,
+                                        text_mode=False, repo_answer=repo_repeat)
+                    if repo_repeat:
+                        turn.inference["repo_repeat_finished"] = True
+                    self._close_plan(turn, model)
+                    break
             if turn.truncated_writes > refused_before:
                 if turn.truncated_writes >= 2:
                     self._say(turn, model,
@@ -927,8 +1302,16 @@ class AgentManager:
                 turn.reply_text += "\n" + turn.done_note
                 turn.inference["said_by_kiwibro"] = "note"
                 break
+            if written_html and all(result.ok and not (result.meta or {}).get("syntax_error") for result in outcomes):
+                outcome = self._look_after_write(turn, model, written_html)
+                if outcome == "more":
+                    continue
+                if outcome == "ended":
+                    self._close_plan(turn, model)
+                    break
             if turn.finished_files and turn.plan is None:
-                outcome = self._look_or_review(turn, model, settings, "", None) if round_index < max_rounds - 1 else ""
+                outcome = (self._look_or_review(turn, model, "", None, native=native)
+                           if round_index < max_rounds - 1 else "")
                 if outcome == "more":
                     continue
                 if outcome == "ended":
@@ -970,11 +1353,10 @@ class AgentManager:
         self._report_nothing_done(turn, model)
         self._goal_line(turn, model)
 
-        # Final answer phase. Title is deterministic-first so `done` stays fast; memory
-        # extraction runs in a daemon thread after `done` (the stream closes immediately,
-        # the UI refreshes its memory count from /api/bootstrap or /api/memories later).
+        # Title is deterministic so the terminal frame stays fast. Memory extraction
+        # waits in the background for the chat to finish and the engine to be idle.
         self._raise_if_aborted(turn)
-        self._show_repeats_again(turn)  # before "done": the next message may follow at once
+        self._show_repeats_again(turn)
         late = self._drain_steering(turn, last=True)
         for _ in range(LATE_NOTE_PASSES):  # notes that arrived after the last reply had read the chat
             if not late:
@@ -999,9 +1381,10 @@ class AgentManager:
                     tool_rescued=bool(turn.text_calls), latency_ms=turn.sense_trace["elapsed_ms"])
             except Exception:
                 log.warning("adaptive outcome recording failed", exc_info=True)
-        self._start_memory_extraction(turn.conversation_id, model)
-        safemode.commit_turn(self.db, turn)  # recorded before "done", so a review right after sees the step
-        turn.emit(
+        if turn.inference.get("said_by_kiwibro") != "read_file" or turn.steering_received:
+            self._start_memory_extraction(turn.conversation_id, model)
+        safemode.commit_turn(self.db, turn)
+        turn.finish(
             "done",
             {
                 "message_id": turn.last_message_id or turn.user_message_id,
@@ -1020,7 +1403,7 @@ class AgentManager:
 
     # --- looking at the pages a turn made ----------------------------------------------------
 
-    def _look_options(self, turn: Turn, kit: str = "", path: str = "") -> pagecheck.Options:
+    def _look_options(self, turn: Turn, workspace: Workspace, path: str, kit: str = "") -> pagecheck.Options:
         """What this request expects of a page: the kit's own checks, what the message names, and in goal mode
         the phone look and the goal itself."""
         try:
@@ -1035,12 +1418,16 @@ class AgentManager:
         if brief and (goal or brief.goal):
             goal = f"Original request: {brief.request[:500]}\nRevision: {turn.message[:300]}"
         return pagecheck.Options(
-            moves=moves or bool(made and made.name != "web/scene-3d" and made.moves),
+            moves=(moves or bool(made and made.name != "web/scene-3d" and made.moves)) and kit != components.HINGED_PANEL,
             phone=bool(turn.goal) or pagecheck.wants_phone(turn.message) or bool(
                 brief and (brief.goal or pagecheck.wants_phone(brief.request))
             ),
             not_text=made.not_text if made else (),
             goal=goal,
+            expected_ids=(
+                pagecheck.requested_ids(_CODE_FENCES.sub("", turn.message), workspace, path)
+                if not turn.steering_received and str(workspace.root) == turn.safety.get("workspace") else ()
+            ),
         )
 
     @staticmethod
@@ -1070,7 +1457,7 @@ class AgentManager:
         turn.reply_text = text
         turn.inference["said_by_kiwibro"] = kind
         turn.emit("delta", {"text": text})
-        turn.emit("done", {
+        turn.finish("done", {
             "message_id": reply["id"], "aborted": False, "model": model, "usage": self._usage_payload(turn),
             "stats": {"tool_calls": 0, "tool_rounds": 0,
                       "duration_ms": int((time.monotonic() - turn.started_at) * 1000)},
@@ -1098,27 +1485,44 @@ class AgentManager:
         else:
             turn.pages.note_changed(target)
 
-    def _look_or_review(self, turn: Turn, model: str, settings: dict[str, Any], content: str,
-                        message: dict[str, Any] | None) -> str:
+    def _look_after_write(self, turn: Turn, model: str, written_html: set[str]) -> str:
+        due = [page.path for page in turn.pages.pages.values() if page.dirty]
+        if len(due) != 1 or due[0] not in written_html or turn.pages.unfinished() is not None:
+            return ""
+        # Only model text can satisfy an explicitly requested answer. Check the plan
+        # before our automatic inspection adds any similarly worded text to the reply.
+        needs_reply = (turn.goal or _PAGE_REPLY_REQUEST.search(turn.message)
+                       or (turn.plan is not None and turn.plan.unmet(turn.reply_text)))
+        outcome = self._look_or_review(turn, model, "", None, native=True)
+        return "more" if outcome == "ended" and needs_reply else outcome
+
+    def _look_or_review(self, turn: Turn, model: str, content: str,
+                        message: dict[str, Any] | None, *, native: bool) -> str:
         """The turn would end here. A page it wrote or changed is looked at first, and a goal turn checks its other
         work. "more": the model gets another round; "ended": Kiwibro has said the last line; "": nothing to do."""
         if turn.abort.is_set():
             return ""
         try:
-            return self._looking(turn, model, content, message)
+            return self._looking(turn, model, content, message, native=native)
         except TurnAborted:
             raise
         except Exception:  # a check must never break a turn
             log.warning("turn %s: the look at the page failed", turn.conversation_id, exc_info=True)
             return ""
 
-    def _looking(self, turn: Turn, model: str, content: str, message: dict[str, Any] | None) -> str:
+    def _looking(self, turn: Turn, model: str, content: str, message: dict[str, Any] | None, *, native: bool) -> str:
         pages = turn.pages
         limit = pageloop.GOAL_LOOKS if turn.goal else pageloop.LOOKS
         page = pages.due()
         if page is None:
             stuck = pages.unfinished() if message is not None else None
             if stuck is not None:  # the problems were named and nothing was changed: more looks would say the same
+                if native and _RENDER_REQUEST.search(_CODE_FENCES.sub("", turn.message)) and (
+                    _PAGE_REPLY_REQUEST.search(turn.message) or (turn.plan is not None and turn.plan.remaining())
+                ):
+                    if not stuck.said:
+                        self._stop_looking(turn, model, stuck, "", None)
+                    return ""
                 self._stop_looking(turn, model, stuck, content, message)
                 return "ended"
             return self._review_goal(turn, content, message)
@@ -1129,17 +1533,34 @@ class AgentManager:
             return "ended"
         line = prompts.LOOK_FIRST.format(file=page.path) if page.looks == 0 else prompts.LOOK_AGAIN
         args = {"path": page.path}
+        settings = self._settings()
+        decision = None
+        if native:
+            with turn.steering_lock:
+                if turn.steering_received:
+                    return ""
+            if (not settings.get("agent_enabled", True) or _RENDER_REFUSAL.search(turn.message)
+                    or page.workspace.root != self._workspace(turn.conversation_id).root
+                    or safety.permission(settings, "look_at_page") != "auto"
+                    or safemode.gate(self.db, turn.conversation_id, "look_at_page").refusal):
+                return ""
+            decision = safety.decide(settings, "look_at_page", args, workspace=page.workspace,
+                                     turn_state=turn.safety, risk="read")
+            if decision.mode != "auto":
+                return ""
         call = {"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
                 "function": {"name": "look_at_page", "arguments": json.dumps(args)}}
         phase, label = tools.phase_for("look_at_page")
         turn.emit("status", {"phase": phase, "label": label})
         context = ToolContext(
             workspace=page.workspace, memory=self.memory, search=self.search, conversation_id=turn.conversation_id,
-            llm=self.llm, current_model=turn.model, notes=self.notes, settings=self._settings(),
-            look=self._look_options(turn, page.kit, page.path),
+            llm=self.llm, current_model=turn.model, notes=self.notes, settings=settings,
+            look=self._look_options(turn, page.workspace, page.path, page.kit),
         )
         started = time.monotonic()
-        result = tools.execute_tool("look_at_page", args, context)  # nothing is stored before it has run
+        self._raise_if_aborted(turn)
+        with safety.applied(decision):
+            result = tools.execute_tool("look_at_page", args, context)  # nothing is stored before it has run
         duration = int((time.monotonic() - started) * 1000)
         self._raise_if_aborted(turn)
         # What the user sees: the line, then the look. A reply that already claimed the page was done is taken back.
@@ -1313,7 +1734,7 @@ class AgentManager:
         turn.reply_text = text
         turn.inference["english_only"] = found.code
         turn.emit("delta", {"text": text})
-        turn.emit("done", {
+        turn.finish("done", {
             "message_id": reply["id"], "aborted": False, "model": model, "usage": self._usage_payload(turn),
             "stats": {"tool_calls": 0, "tool_rounds": 0,
                       "duration_ms": int((time.monotonic() - turn.started_at) * 1000)},
@@ -1400,7 +1821,7 @@ class AgentManager:
         self._say(turn, str(turn.model), said, {"checked_by_kiwibro": True}, "browser")
         return True
 
-    def _scene_first(self, turn: Turn, model: str) -> str:
+    def _scene_first(self, turn: Turn, model: str, *, native: bool) -> str:
         """Build a scene when the request fits the component's complete command syntax."""
         if turn.facts is None or "component" not in turn.facts.tools or turn.attachments:
             return ""
@@ -1411,6 +1832,22 @@ class AgentManager:
             request = turn.visual_brief.request
         elif turn.reaction is not None:
             return ""
+        hinge = _HINGED_PANEL_REQUEST.fullmatch(turn.message.strip()) if not turn.goal else None
+        if hinge is not None:
+            values = {"filename": hinge["filename"], "edge": hinge["edge"].lower()}
+            result = self._call_first(turn, "component", {"action": "use", "name": components.HINGED_PANEL,
+                                                          "values": values})
+            if result.ok:
+                turn.kit_called_for = False
+                turn.inference["scene_started"] = True
+                reviewed = self._look_or_review(turn, model, "", None, native=native)
+                if reviewed:
+                    return reviewed
+                said = prompts.KIT_MADE.format(files=values["filename"])
+            else:
+                said = f"Could not create {values['filename']}. {result.content}"
+            self._say(turn, model, said, {"checked_by_kiwibro": True}, "kit")
+            return "ended"
         values = components.scene_request(request)
         if values is None or not values.get("filename"):
             return ""
@@ -1429,8 +1866,78 @@ class AgentManager:
         if "component" in turn.tools_ok:
             turn.kit_called_for = False  # any remaining work starts from the file on disk
             turn.inference["scene_started"] = True
-            return self._look_or_review(turn, model, self._settings(), "", None) or "continue"
+            return self._look_or_review(turn, model, "", None, native=native) or "continue"
         return "continue"
+
+    def _native_visual_first(self, turn: Turn, model: str, prepared: PreparedContext,
+                             tool_list: list[dict[str, Any]] | None) -> str:
+        """Ask for one bounded component decision before general visual generation."""
+        info = prepared.model_info or {}
+        if (not _native_mind(model, info) or info.get("arch") != "gemma4" or turn.goal or turn.attachments
+                or turn.reaction is not None or turn.steering_received or turn.prompt_changed
+                or turn.plan is None or _PAGE_REPLY_REQUEST.search(turn.message) or plan.told_to_search(turn.message)
+                or not any(item["function"]["name"] == "component" for item in tool_list or ())):
+            return ""
+        bindings = visual_brief.hinge_bindings(turn.message)
+        if bindings is None:
+            return ""
+        target = self._workspace(turn.conversation_id).root / bindings["filename"]
+        writes = [step for step in turn.plan.steps if step.kind == "write"]
+        if (target.exists() or target.is_symlink() or len(writes) != 1 or writes[0].target is None
+                or writes[0].target.path != target or any(step.kind in {"read", "run"} for step in turn.plan.steps)):
+            return ""
+        offered = visual_action.hinged_tools(bindings)
+        if not offered:
+            return ""
+        messages = list(prepared.messages)
+        # The normal scaffold repeats the entire ungrouped plan and kit instructions.
+        # Keep the user's brief, memories and directives in this short-scoped request.
+        note = prepared.turn_context
+        latest = messages[-1]
+        if note and latest["role"] == "user" and isinstance(latest.get("content"), str) and latest["content"].endswith(note):
+            lean_note = note
+            kit = components.default_library().get(components.HINGED_PANEL)
+            for scaffold in (turn.plan.note(), components.advice(kit)):
+                if scaffold:
+                    lean_note = lean_note.replace(scaffold, "", 1)
+            messages[-1] = {**latest, "content": latest["content"][:-len(note)] + lean_note}
+        messages.append({"role": "user", "content": (
+            "Choose one component action for my full brief above. Action use builds a rectangular panel on "
+            "a fixed frame with the already bound values. Action show continues with a custom design if the "
+            "kit cannot meet a requirement. Review these values bound from my brief. "
+            + json.dumps(bindings, ensure_ascii=False)
+        )})
+        turn.emit("status", {"phase": "thinking", "label": "Choosing a visual component"})
+        try:
+            bind_turn(turn.conversation_id, turn.emit)
+            result = self.llm.stream_chat(
+                model=model, messages=messages, tools=offered, temperature=0, max_tokens=64, abort=turn.abort,
+                extra={"tool_choice": "required", "parallel_tool_calls": False,
+                       "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}},
+            )
+        except LLMError:
+            log.info("turn %s: bounded visual action unavailable", turn.conversation_id)
+            result = None
+        self._raise_if_aborted(turn)
+        self._drain_steering(turn)
+        turn.kit_called_for = False
+        if result is None:
+            return ""
+        self._record_usage(turn, result)
+        if result.finish_reason not in {"stop", "tool_calls"} or turn.steering_received:
+            return ""
+        action = visual_action.hinged_action(bindings, result.tool_calls)
+        if action is None or action["action"] != "use":
+            return ""
+        turn.inference["scene_started"] = True
+        applied = self._call_first(turn, "component", action)
+        if not applied.ok:
+            return "continue"
+        # The accepted kit covers this single file's specification. Keep its recorded
+        # write in the plan and let the regular browser review check the resulting page.
+        turn.plan.steps = writes
+        turn.emit("plan", {"steps": turn.plan.statuses()})
+        return self._look_or_review(turn, model, "", None, native=True) or "continue"
 
     def _redo_on_web(self, turn: Turn, reaction: Any) -> bool:
         """Whether doing the request again means searching: it asked for the web or for something
@@ -2144,15 +2651,165 @@ class AgentManager:
         self._say(turn, model, said, {"checked_by_kiwibro": True}, "note")
         return True
 
-    def _call_first(self, turn: Turn, name: str, args: dict[str, Any]) -> ToolResult:
+    def _call_first(
+        self, turn: Turn, name: str, args: dict[str, Any], *, automatic_workspace: Path | None = None,
+    ) -> ToolResult:
         """Record and execute an app-selected call through the same gates as a model call."""
         call = {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
         message = self.db.add_message(turn.conversation_id, "assistant", "", tool_calls=[call], model=turn.model)
         turn.last_message_id = message["id"]
-        result = self._handle_tool_call(turn, call, self._settings())
+        result = self._handle_tool_call(turn, call, self._settings(), automatic_workspace=automatic_workspace)
         self._raise_if_aborted(turn)
         return result
+
+    def _native_read_first(
+        self, turn: Turn, settings: dict[str, Any], model_info: dict[str, Any],
+        tool_list: list[dict[str, Any]] | None, *, literal_field: str | None = None,
+    ) -> bool:
+        """Run one exact native Auto read so the first generation can use its evidence."""
+        if (not _native_mind(turn.model, model_info) or settings.get("tool_profile") not in (None, "auto")
+                or not tool_list or tool_list[0]["function"]["name"] != "read_file"
+                or _native_auto_names(turn) != {"read_file"} or turn.plan is None):
+            return False
+        first, *following = turn.plan.steps
+        if first.kind != "read" or first.target is None or any(step.kind != "answer" for step in following):
+            return False
+        match = _NATIVE_READ.fullmatch(first.text.strip())
+        if match is None:
+            return False
+        operand = match["path"]
+        if operand[0] in ("\x60", '"', "'") and operand[0] == operand[-1]:
+            operand = operand[1:-1]
+        try:
+            # A token found inside a quoted filename is not necessarily the named file.
+            if self._workspace(turn.conversation_id).resolve(operand) != first.target.path:
+                return False
+        except (SandboxError, RuntimeError):
+            return False
+        if self._drain_steering(turn):
+            return False
+        result = self._call_first(turn, "read_file", {"path": first.target.shown})
+        self._drain_steering(turn)
+        if not result.ok or (result.meta or {}).get("paged"):
+            turn.native_unscoped = turn.prompt_changed = True
+        elif literal_field:
+            value = _literal_read_value(result, literal_field, first.target.shown)
+            if value is not None:
+                with turn.steering_lock:
+                    if not turn.steering_received:
+                        self._raise_if_aborted(turn)
+                        for step in following:
+                            step.done = True
+                        self._say(turn, str(turn.model), value, {"checked_by_kiwibro": True}, "read_file")
+        return True
+
+    def _native_repo_first(
+        self, turn: Turn, model_info: dict[str, Any] | None, tool_list: list[dict[str, Any]] | None,
+    ) -> bool:
+        """Put one observed directory inventory ahead of a native repo inspection."""
+        if (not _native_mind(turn.model, model_info) or turn.goal or turn.attachments or turn.reaction is not None
+                or turn.plan is not None or not any(tool["function"]["name"] == "list_files" for tool in tool_list or [])):
+            return False
+        found = _REPO_INSPECTION.fullmatch(turn.message.strip())
+        if found is None:
+            return False
+        subject = found["subject"]
+        if "/" in subject or "```" in subject or _REPO_OTHER_ACTION.search(subject) or _REPO_LIST_REFUSAL.search(subject):
+            return False
+        settings = self._settings()
+        if (settings.get("tool_profile") not in (None, "auto") or not settings.get("agent_enabled", True)
+                or tools.permission_mode(settings, "list_files") != "auto"
+                or safemode.gate(self.db, turn.conversation_id, "list_files").refusal):
+            return False
+        if self._drain_steering(turn):
+            turn.prompt_changed = True
+            return False
+        workspace = self._workspace(turn.conversation_id)
+        root = workspace.root
+        if str(root) != turn.safety.get("workspace"):
+            return False
+        try:
+            relative = Path(found["path"])
+            folder = workspace.resolve(found["path"], must_exist=True)
+            if folder != root / relative or not folder.is_dir():
+                return False
+        except (SandboxError, OSError, RuntimeError):
+            return False
+        with turn.steering_lock:
+            received = turn.steering_received
+        if received:
+            if self._drain_steering(turn):
+                turn.prompt_changed = True
+            return False
+        self._raise_if_aborted(turn)
+        result = self._call_first(turn, "list_files", {"path": relative.as_posix()}, automatic_workspace=root)
+        if self._drain_steering(turn):
+            turn.prompt_changed = True
+        if result.ok:
+            turn.inference["repo_listed_first"] = True
+            turn.repo_scope = folder
+        return True
+
+    def _repo_dependency(
+        self, turn: Turn, prepared: PreparedContext, tool_list: list[dict[str, Any]] | None,
+    ) -> tuple[Path, str, bool] | None:
+        """Find one common absolute import through current, fully visible source reads."""
+        scope = turn.repo_scope
+        request = _CODE_FENCES.sub("", turn.message)
+        if (scope is None or len(turn.repo_source_reads) < 2 or turn.repo_dependency_tried or turn.steering_received
+                or not _REPO_SHARED_SOURCE.search(request) or _REPO_READ_REFUSAL.search(request)
+                or not any(tool["function"]["name"] == "read_file" for tool in tool_list or [])):
+            return None
+        settings = self._settings()
+        permission = tools.permission_mode(settings, "read_file")
+        if (settings.get("tool_profile") not in (None, "auto") or not settings.get("agent_enabled", True)
+                or permission == "deny" or safemode.gate(self.db, turn.conversation_id, "read_file").refusal):
+            return None
+        workspace = self._workspace(turn.conversation_id)
+        root = workspace.root
+        if str(root) != turn.safety.get("workspace") or not scope.is_relative_to(root):
+            return None
+        visible = {row["tool_call_id"]: row.get("content") for row in prepared.messages
+                   if row["role"] == "tool" and row.get("tool_call_id")}
+        imports: dict[str, int] = {}
+        for path, (stamp, call_id) in list(turn.repo_source_reads.items())[-8:]:
+            source = visible.get(call_id)
+            if (path.suffix != ".py" or not isinstance(source, str) or len(source) > 8000 or "\n… [" in source
+                    or _file_stamps(workspace, [path.relative_to(root).as_posix()]) != (stamp,)):
+                continue
+            try:
+                tree = ast.parse(source)
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            required = {node.module for node in tree.body if isinstance(node, ast.ImportFrom)
+                        and not node.level and node.module and _DOTTED_PYTHON_MODULE.fullmatch(node.module)}
+            for module in required:
+                imports[module] = imports.get(module, 0) + 1
+        common = [module for module, count in imports.items() if count >= 2]
+        if not 1 <= len(common) <= 8:
+            return None
+        matches = []
+        try:
+            for module in common:
+                base = scope.joinpath(*module.split("."))
+                for path in (base.with_suffix(".py"), base / "__init__.py"):
+                    if workspace.resolve(path) != path:
+                        return None
+                    if path.is_file():
+                        matches.append(path)
+        except (SandboxError, OSError, RuntimeError):
+            return None
+        if len(matches) != 1 or matches[0] in turn.repo_source_reads:
+            return None
+        path = matches[0].relative_to(root).as_posix()
+        # Preflight on copied counters so only the ordinary tool path owns the action record.
+        state = {**turn.safety, "counters": dict(turn.safety.get("counters", {}))}
+        decision = safety.decide(settings, "read_file", {"path": path}, workspace=workspace,
+                                 turn_state=state, risk=tools.TOOL_SPECS["read_file"].risk)
+        if decision.mode == "deny" or turn.steering_received:
+            return None
+        return root, path, permission == "auto" and decision.mode == "auto"
 
     def _act_instead(self, turn: Turn, result: ChatResult, *, written_note: bool = False) -> None:
         """The user asked for something code can do exactly as asked (keep a dictated note,
@@ -2329,6 +2986,18 @@ class AgentManager:
         turn.emit("delta", {"text": "\n\n" + left})
 
     @staticmethod
+    def _facts_now(turn: Turn) -> steer.Facts:
+        """The turn's facts as they stand now: how many tools ran, and no sum that the turn itself put into a
+        file or a command. "A file with the line x = 41 + 1" dictates text; it does not ask for 42, and a
+        reply held to 42 was made to report output the program never printed."""
+        def dictated(asked: str) -> bool:
+            whole = re.compile(rf"(?<![\w.]){re.escape(''.join(asked.split()))}(?!\w|\.\d)")
+            return any(whole.search(text) for text in turn.authored)
+
+        worked = tuple((asked, result) for asked, result in turn.facts.worked if not dictated(asked))
+        return replace(turn.facts, tools_ran=len(turn.tools_ok), worked=worked)
+
+    @staticmethod
     def _worked(turn: Turn) -> tuple[tuple[str, str], ...]:
         """The sums and letter counts in the message, done exactly in code: a small model gets them
         wrong with confidence."""
@@ -2389,7 +3058,7 @@ class AgentManager:
         """Kiwi Mind is stuck: the model the user selected writes everything left of this turn, tool calls
         included, as it did before Kiwi Mind existed. The next turn starts on Kiwi Mind again. False when
         no helper is chosen, or it already leads or could not start."""
-        if turn.model != KIWIMIND or turn.lead_lost:
+        if turn.model != KIWIMIND or turn.lead_lost or turn.direct_image:
             return False
         helper = self.llm.helper()
         if helper is None:
@@ -2415,10 +3084,15 @@ class AgentManager:
         system_prompt = self._system_prompt(
             {**settings, "workspace": self._folder(turn.conversation_id)}, model=model, model_info=info
         )
-        tool_list = self._tool_list(model, settings, info)
-        turn.system_prompt, turn.reserve, turn.prompt_changed = system_prompt, self._tool_tokens(model, tool_list), False
+        tool_list = self._tool_list(model, settings, info, turn=turn)
+        turn.system_prompt = system_prompt
+        turn.reserve = self._tool_tokens(model, tool_list, info)
+        if turn.direct_image:
+            turn.reserve += DIRECT_IMAGE_TOKENS
+        turn.prompt_changed = False
         prepared = self.context.prepare(
-            turn.conversation_id, model, system_prompt, turn_context=turn.turn_context, reserve_tokens=turn.reserve
+            turn.conversation_id, model, system_prompt, turn_context=turn.turn_context, reserve_tokens=turn.reserve,
+            anchor_user_id=turn.user_message_id if turn.direct_image else None,
         )
         turn.page_limit = library.page_limit(prepared.budget)
         self._emit_context(turn, prepared)
@@ -2437,11 +3111,12 @@ class AgentManager:
         nudge: str | None = None,
         cool: bool = False,
         open_call: bool = False,
+        answer_only: bool = False,
     ) -> ChatResult:
         settings = self._settings()
         if model != turn.model or turn.prompt_changed:  # who writes the turn changed since the caller read its state
             model, _prompt, tools_now, text_mode, prepared = self._state_for(turn)
-            tool_list = tools_now if tool_list is not None else None  # a caller that forbade tools still does
+            tool_list = tools_now if tool_list is not None and not answer_only else None
         if turn.lead and model == turn.lead and not turn.lead_said:
             turn.lead_said = True
             turn.emit("status", {"phase": "thinking", "label": f"{turn.lead_name} is taking over."})
@@ -2451,26 +3126,64 @@ class AgentManager:
             temperature = min(temperature, steer.RETRY_TEMPERATURE)
         max_tokens = self._max_tokens(turn, prepared, settings)
         profile = inference.model_profile(model, prepared.model_info)
-        budgets = inference.uses_budgets(profile, self.llm.direct_on())  # thinking never touches the prompt
+        native_mind = _native_mind(model, prepared.model_info)
+        if answer_only:
+            text_mode = open_call = False
+            if not native_mind:
+                tool_list = None
+        budgets = inference.uses_budgets(profile, native_mind or self.llm.direct_on())
+        must_act = not answer_only and (round_index > 0 or (turn.plan is not None and bool(turn.plan.remaining())))
+
+        def request_fields(thinking: bool) -> dict[str, Any]:
+            fields = (inference.budget_payload(profile, think=thinking, must_act=must_act) if budgets
+                      else inference.reasoning_payload(profile, think=thinking))
+            if budgets and thinking and turn.sense_trace and float(turn.sense_trace.get("complexity") or 0.0) >= 0.65:
+                fields["thinking_budget_tokens"] = max(fields["thinking_budget_tokens"], int(turn.sense_trace.get("budget") or 0))
+            if native_mind and not thinking:
+                # Some native templates still generate reasoning with a zero budget.
+                # Keep the user's Off setting and Auto's shallow turns off in the template.
+                fields = {**fields, **inference.NO_THINKING, "chat_template_kwargs": {"enable_thinking": False}}
+            return fields
+
+        def rendered(fields: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in fields.items() if k not in inference.BUDGET_KEYS}
+
+        # The native server has one slot, and its template renders the tool block and the thinking switch at the
+        # top of the prompt: a request that changes either has the whole prompt read again (measured on the
+        # laptop: 96 s and 112 s before the first word). ``held`` is that top as the slot holds it now.
+        held = inference.PREFIX_TRACKER.held(model, self.llm.mind_server()) if native_mind else None
+        catalog = None  # the whole tool block, for a request of this turn that offers no tools
+        if held is not None and not tool_list and not text_mode and turn.direct_image is None:
+            catalog = self._tool_list(model, settings, prepared.model_info)
         if turn.thinking is None:  # decided once per turn: with the server a flip re-prefills everything
+            previous, flip_reads = self._thinking.get(turn.conversation_id), 0 if budgets else prepared.used
+            limit = inference.SWITCH_PREFILL_TOKENS
+            sends = tool_list or catalog  # the tool block this request carries when the slot holds it
+            if held is not None and held.thinking is not None and held.salt == inference.top_salt(
+                sends, rendered(request_fields(held.thinking))
+            ):
+                # The slot holds this request's top with its switch as it is. The switch changes only where
+                # reading the prompt again is cheap; "on" and "off" in Settings stay absolute.
+                previous = held.thinking
+                flip_reads = prepared.used + self._tool_tokens(model, sends, prepared.model_info)
+                limit = inference.SPEEDS.switch_limit(model)
+                if previous and tool_list:
+                    # Thinking nobody asked for costs every round of a working turn; one reading ends it.
+                    flip_reads = 0
             turn.thinking = inference.turn_reasoning(
-                settings.get("reasoning"),
-                turn.message,
-                previous=self._thinking.get(turn.conversation_id),
-                prompt_tokens=0 if budgets else prepared.used,
+                settings.get("reasoning"), turn.message, previous=previous, prompt_tokens=flip_reads, limit=limit,
             )
             self._thinking[turn.conversation_id] = turn.thinking
         think = turn.thinking
-        must_act = round_index > 0 or (turn.plan is not None and bool(turn.plan.remaining()))
-        if budgets:
-            extra = inference.budget_payload(profile, think=think, must_act=must_act)
-            if think and turn.sense_trace:  # the standard floor stands; only a hard turn scales up
-                estimated = int(turn.sense_trace.get("budget") or 0)
-                if float(turn.sense_trace.get("complexity") or 0.0) >= 0.65:
-                    extra["thinking_budget_tokens"] = max(extra["thinking_budget_tokens"], estimated)
-        else:
-            extra = inference.reasoning_payload(profile, think=think)
-        prompt_extra = {k: v for k, v in extra.items() if k not in inference.BUDGET_KEYS}  # what renders
+        extra = request_fields(think)
+        prompt_extra = rendered(extra)  # what renders
+        # Small talk and a plain answer offer no tools. Dropping the block would change the top of the prompt, and
+        # the next working turn would read it all again. Where the slot holds the block it stays, switched off.
+        muted: list[dict[str, Any]] | None = None
+        if catalog and held is not None and held.salt == inference.top_salt(catalog, prompt_extra):
+            window = int((prepared.model_info or {}).get("context") or 0)
+            if prepared.used + self._tool_tokens(model, catalog, prepared.model_info) + max_tokens <= window:
+                muted = catalog
         attempts = 0
         collapsed = False  # the reply collapsed once; this request recovers it
         kept = ""  # the good start of a reply that began repeating itself (continued, not redone)
@@ -2492,7 +3205,8 @@ class AgentManager:
             if correction:
                 messages = [*messages, {"role": "user", "content": correction}]
             if overthought:  # act without thinking this once (also transient)
-                messages = [*messages, {"role": "user", "content": prompts.ACT_NOW.format(step=self._next_step(turn))}]
+                if not answer_only:
+                    messages = [*messages, {"role": "user", "content": prompts.ACT_NOW.format(step=self._next_step(turn))}]
                 if budgets:  # the runtime ignored the budget: switch thinking off in the template too
                     request_extra = {k: v for k, v in request_extra.items() if k != "reasoning_budget_message"}
                     request_extra["thinking_budget_tokens"] = 0
@@ -2507,29 +3221,53 @@ class AgentManager:
                 limit = inference.THINK_BUDGET_CHARS if think and must_act and not no_thinking else 0
             turn.think_chars, turn.think_budget = 0, limit
             request_extra = {**request_extra, **self._adapter_extra(turn, model, prepared)}
-            reuse = inference.PREFIX_TRACKER.observe(model, messages, tool_list, prompt_extra)  # sampling is not prompt
+            request_tools = tool_list or muted
+            silent = bool(request_tools) and (answer_only or not tool_list)
+            if silent:
+                # Native llama.cpp keeps these schemas in the template and switches off tool parsing.
+                request_extra["tool_choice"] = "none"
+            if turn.direct_image is not None:
+                messages = self._image_request(turn, model, prepared, messages)
+                self._raise_if_aborted(turn)
+                max_tokens = self._max_tokens(turn, prepared, settings)
+                reuse = {}  # only native server timings know the real image token count and reuse
+            else:
+                # Prepared context appends stable message objects; only its changes need to be counted again.
+                reuse = inference.PREFIX_TRACKER.observe(
+                    model, messages, request_tools, prompt_extra, memo=None if text_mode else turn.prefix_memo,
+                )
             turn.timer = inference.RoundTimer()
-            turn.stream_filter = toolcall.StreamFilter()
+            no_calls = answer_only or silent  # nothing the reply writes is taken as a call
+            turn.stream_filter = toolcall.StreamFilter(additional_openers=_GEMMA_TOOL_MARKERS if no_calls else ())
             turn.stream_tail, turn.loop_checked, turn.sense_checked = "", 0, 0
+            turn.native_tool_charge = (
+                self._tool_tokens(model, request_tools, prepared.model_info)
+                if native_mind else 0
+            )
+            if native_mind:
+                inference.PREFIX_TRACKER.release(model)  # in flight: what the slot holds is not known
             try:
                 # Kiwi Mind: this chat's cache slot and status line. A leading helper was announced above, once.
                 bind_turn(turn.conversation_id, None if model == turn.lead else turn.emit)
                 result = self.llm.stream_chat(
                     model=model,
                     messages=messages,
-                    tools=tool_list,
+                    tools=request_tools,
                     temperature=min(temperature, steer.RETRY_TEMPERATURE) if correction else temperature,
                     max_tokens=max_tokens,
                     on_delta=self._delta_callback(turn),
                     on_reasoning=self._reasoning_callback(turn),
-                    on_rewrite=self._rewrite_callback(turn),
+                    on_rewrite=self._rewrite_callback(turn, answer_only=no_calls),
                     abort=turn.abort,
                     extra=request_extra or None,
                     open_call=open_call,
                 )
                 turn.timer.finish()
+                if native_mind and turn.direct_image is None:
+                    switch = {k: request_extra[k] for k in ("chat_template_kwargs", "reasoning_effort") if k in request_extra}
+                    inference.PREFIX_TRACKER.hold(model, request_tools, {**prompt_extra, **switch}, self.llm.mind_server())
                 self._note_round(turn, round_index, think=think, reuse=reuse, result=result)
-                self._rescue_tool_calls(turn, result, settings)
+                self._rescue_tool_calls(turn, result, settings, answer_only=no_calls)
                 if kept:  # the stored reply is what the user saw: the good start, then the rest
                     result.content = f"{kept}\n\n{result.content.lstrip()}" if result.content.strip() else kept
                 return result
@@ -2550,7 +3288,7 @@ class AgentManager:
                     self._judge_adapters(turn, spoiled=False)
                     correction = prompts.STEER_NOTE.format(note=redirect.verdict.note)
                     # Told that it has the tool, a small model often says again that it cannot.
-                    open_call = open_call or (redirect.verdict.call and model == KIWIMIND
+                    open_call = open_call or (not answer_only and redirect.verdict.call and model == KIWIMIND
                                               and tool_list is not None and not text_mode)
                 turn.partial_text = ""
                 turn.emit("rewrite", {"text": "", "reasoning": ""})
@@ -2581,10 +3319,20 @@ class AgentManager:
                 turn.emit("rewrite", {"text": turn.partial_text, "reasoning": ""})
                 turn.emit("status", {"phase": "thinking", "label": "It started repeating itself. Trying again"})
             except ContextLimitError:
+                if muted and not tool_list:  # the kept tool block did not fit after all: ask without it
+                    muted = None
+                    continue
+                if answer_only and tool_list:
+                    tool_list = None
+                    if turn.partial_text or turn.partial_reasoning:
+                        turn.partial_text = turn.partial_reasoning = ""
+                        turn.emit("rewrite", {"text": "", "reasoning": ""})
+                    continue
                 attempts += 1
-                if attempts == 1 and self.context.recover_aggressive(turn.conversation_id, model):
+                anchor = prepared.anchor_user_id
+                if attempts == 1 and self.context.recover_aggressive(turn.conversation_id, model, anchor_user_id=anchor):
                     log.info("context limit hit; summarised half the history and retrying")
-                elif attempts <= 2 and self.context.hard_recover(turn.conversation_id):
+                elif attempts <= 2 and self.context.hard_recover(turn.conversation_id, anchor_user_id=anchor):
                     log.info("context limit hit again; hard-trimmed history and retrying")
                 else:
                     raise
@@ -2592,12 +3340,20 @@ class AgentManager:
                     raise TurnAborted()
                 prepared = self.context.prepare(
                     turn.conversation_id, model, turn.system_prompt, turn_context=turn.turn_context,
-                    reserve_tokens=turn.reserve,
+                    reserve_tokens=turn.reserve, anchor_user_id=anchor,
                 )
                 self._emit_context(turn, prepared)
                 turn.partial_text = ""
                 turn.partial_reasoning = ""
             except LLMError as exc:
+                if answer_only and exc.kind == "tools":
+                    if turn.partial_text or turn.partial_reasoning:
+                        turn.partial_text = turn.partial_reasoning = ""
+                        turn.emit("rewrite", {"text": "", "reasoning": ""})
+                    if tool_list:
+                        tool_list = None
+                        continue
+                    return ChatResult()
                 if turn.lead is None or model != turn.lead or turn.partial_text or turn.partial_reasoning:
                     raise
                 # The helper could not start, or failed before showing anything: Kiwi Mind finishes the turn.
@@ -2605,7 +3361,8 @@ class AgentManager:
                 turn.emit("status", {"phase": "thinking", "label": f"{turn.lead_name} could not answer. Kiwi Mind is answering."})
                 turn.lead, turn.model, turn.lead_lost = None, KIWIMIND, True
                 return self._stream_with_recovery(
-                    turn, model, prepared, tool_list, round_index, text_mode=text_mode, nudge=nudge, cool=cool
+                    turn, model, prepared, tool_list, round_index, text_mode=text_mode, nudge=nudge, cool=cool,
+                    answer_only=answer_only,
                 )
 
     @staticmethod
@@ -2618,7 +3375,9 @@ class AgentManager:
         if turn.plan is not None and any(step.kind == "write" for step in turn.plan.remaining()):
             cap = max(cap, min(WRITE_ROUND_MAX_TOKENS, room))
         if turn.truncated_writes:
-            return max(1, min(cap, room, WRITE_RETRY_MAX_TOKENS))
+            cap = min(cap, WRITE_RETRY_MAX_TOKENS)
+        if turn.truncated_writes or turn.direct_image:
+            return max(1, min(cap, room))
         return cap
 
     @staticmethod
@@ -2652,7 +3411,9 @@ class AgentManager:
         )
 
     @staticmethod
-    def _rescue_tool_calls(turn: Turn, result: ChatResult, settings: dict[str, Any]) -> None:
+    def _rescue_tool_calls(
+        turn: Turn, result: ChatResult, settings: dict[str, Any], *, answer_only: bool = False,
+    ) -> None:
         """Recover tool calls the model wrote as text; release stream text held back for nothing."""
         held_back, turn.stream_filter = turn.stream_filter, None
         if not result.tool_calls and settings.get("agent_enabled", True):
@@ -2661,6 +3422,13 @@ class AgentManager:
                 result.text_calls = True
                 log.info("turn %s: recovered %s tool call(s) written as text", turn.conversation_id, len(calls))
                 result.tool_calls, result.content = calls, cleaned
+        if answer_only:
+            # A parser without tool grammar can still put literal tool markup in its text.
+            held_call = held_back and held_back.held and not (
+                held_back.closer and held_back.held.startswith(held_back.closer)
+            )
+            if result.tool_calls or held_call or any(marker in result.content for marker in _GEMMA_TOOL_MARKERS):
+                raise LLMError("tools", "The model returned a tool call for a plain answer.")
         written = result.content
         result.content = toolcall.unwrap(written)  # "<output>400</output>" is the answer 400
         if held_back is not None:
@@ -2700,7 +3468,7 @@ class AgentManager:
         if len(turn.partial_text) > steer.EARLY_CHARS:
             return
         try:
-            facts = replace(turn.facts, tools_ran=len(turn.tools_ok))
+            facts = AgentManager._facts_now(turn)
             verdict, turn.sense_checked = steer.early(turn.partial_text, facts, turn.sense_checked)
         except Exception:  # reading must never break a reply
             log.warning("turn %s: sense check failed", turn.conversation_id, exc_info=True)
@@ -2711,10 +3479,13 @@ class AgentManager:
             raise steer.Redirect(verdict)
 
     @staticmethod
-    def _rewrite_callback(turn: Turn) -> Callable[[str, str], None]:
+    def _rewrite_callback(turn: Turn, *, answer_only: bool = False) -> Callable[[str, str], None]:
         """The model wrote reasoning as plain text: show it as reasoning, keep the answer."""
 
         def on_rewrite(text: str, reasoning: str) -> None:
+            if answer_only:
+                turn.stream_filter = toolcall.StreamFilter(additional_openers=_GEMMA_TOOL_MARKERS)
+                text = turn.stream_filter.feed(text)
             turn.partial_text = text
             turn.partial_reasoning += reasoning
             turn.emit("rewrite", {"text": text, "reasoning": reasoning})
@@ -2822,6 +3593,51 @@ class AgentManager:
         meta = {**(user_message.get("meta") or {}), "attachments": seen}
         self.db.update_message(user_message["id"], meta=meta)
 
+    def _prepare_direct_image(self, turn: Turn, model: str, info: dict[str, Any] | None) -> bool:
+        if (os.environ.get(DIRECT_IMAGE_ENV) != "1" or not _direct_image_model(model, info)
+                or len(turn.attachments) != 1):
+            return False
+        attachment = turn.attachments[0]
+        if attachment.get("kind") != "image" or "seen" in attachment:
+            return False
+        self._raise_if_aborted(turn)
+        workspace = self._workspace(turn.conversation_id)
+        try:
+            root = workspace.root
+            path = attachment["path"]
+            resolved = workspace.resolve(path, must_exist=True)
+            if (str(root) != turn.safety.get("workspace") or resolved != root / path
+                    or not resolved.is_relative_to(root / media.ATTACHMENTS_DIR)):
+                return False
+            url, _ = delegate.image_data_url(workspace, path, strict_raster=True)
+        except (delegate.DelegateError, SandboxError, OSError, RuntimeError):
+            return False  # the ordinary caption or media facts path handles ineligible inputs
+        self._raise_if_aborted(turn)
+        assert info is not None
+        turn.direct_image = _DirectImage(url, info.get("version"), info.get("size_bytes"))
+        turn.emit("status", {"phase": "seeing", "label": f"Looking at {attachment['name']}"})
+        return True
+
+    def _image_request(
+        self, turn: Turn, model: str, prepared: PreparedContext, messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Attach the pixels at dispatch to the original authored request, including after recovery."""
+        image = turn.direct_image
+        assert image is not None
+        info = self.llm.model_info(model)
+        if (not _direct_image_model(model, info) or info is None
+                or (info.get("version"), info.get("size_bytes")) != (image.version, image.size_bytes)):
+            raise LLMError("vision", "The Kiwi Mind vision model changed during the request. Send the image again.")
+        index = prepared.anchor_user_index
+        if (index is None or prepared.anchor_user_id != turn.user_message_id
+                or index >= len(messages) or messages[index]["role"] != "user"):
+            raise LLMError("vision", "The image request could not be kept in context. Send it again in a shorter chat.")
+        request = messages[index]
+        return [*messages[:index], {**request, "content": [
+            {"type": "text", "text": request["content"]},
+            {"type": "image_url", "image_url": {"url": image.url}},
+        ]}, *messages[index + 1:]]
+
     def warm_prefix(
         self, model: str, conversation_id: str | None = None
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any]] | None:
@@ -2836,6 +3652,10 @@ class AgentManager:
 
         settings = self._settings()
         model_info = self.llm.model_info(model)
+        if _native_mind(model, model_info) and settings.get("tool_profile") in (None, "auto"):
+            # Auto may advertise a narrow schema or no tools. Prefilling the
+            # generic catalog would delay the caller and miss that prefix.
+            return None
         system_prompt = self._system_prompt(
             {**settings, "workspace": self._prompt_folder(conversation_id)}, model=model, model_info=model_info
         )
@@ -2849,25 +3669,30 @@ class AgentManager:
         messages = build_llm_messages(
             combine_system_prompt(system_prompt, summary), [*history, {"role": "user", "content": "…"}]
         )
+        tool_list = self._tool_list(model, settings, model_info)
         if history:
             _ctx, budget, _info = self.context.budget_for(model)
+            if _native_mind(model, model_info):
+                budget = max(512, budget - self._tool_tokens(model, tool_list, model_info))
             used = self.context.used_tokens(messages, model)
             if used > int(budget * COMPACT_TRIGGER) or used > readiness.warm_limit(model):
                 return None
         info = model_info or {}
-        tool_list = self._tool_list(model, settings, model_info)
         if settings.get("agent_enabled", True) and not info.get("tools", False):
             messages = toolcall.to_text_protocol(messages)
         profile = inference.model_profile(model, info)
-        if inference.uses_budgets(profile, self.llm.direct_on()):  # every turn renders thinking on
-            return messages, tool_list, dict(inference.TEMPLATE_THINKING) if profile.reasoning_toggle else {}
         previous = self._thinking.get(conversation_id) if conversation_id else None
         think = previous if previous is not None else inference.wants_reasoning(settings.get("reasoning"), "")
+        native_mind = _native_mind(model, model_info)
+        if native_mind and not think:
+            return messages, tool_list, {**inference.NO_THINKING, "chat_template_kwargs": {"enable_thinking": False}}
+        if inference.uses_budgets(profile, native_mind or self.llm.direct_on()):
+            return messages, tool_list, dict(inference.TEMPLATE_THINKING) if profile.reasoning_toggle else {}
         extra = inference.reasoning_payload(profile, think=think)
         return messages, tool_list, extra
 
     def _tool_list(
-        self, model: str, settings: dict[str, Any], model_info: dict[str, Any] | None
+        self, model: str, settings: dict[str, Any], model_info: dict[str, Any] | None, *, turn: Turn | None = None,
     ) -> list[dict[str, Any]] | None:
         """Native tool definitions for this model, sized to its window.
 
@@ -2877,6 +3702,17 @@ class AgentManager:
         info = model_info or {}
         if not settings.get("agent_enabled", True) or not info.get("tools", False):
             return None
+        if _native_mind(model, info):
+            catalog = tools.tool_defs_for(settings=settings)
+            if settings.get("tool_profile") not in (None, "auto"):
+                return catalog
+            names = _native_auto_names(turn)
+            selected = catalog if names is None else [item for item in catalog if item["function"]["name"] in names]
+            return [
+                {**item, "function": {**item["function"],
+                 "parameters": _compact_parameters(item["function"]["parameters"])}}
+                for item in selected
+            ] or None
         if model == KIWIMIND:  # trained on the whole catalog in one fixed order: the same text for every skill
             return tools.tool_defs_for("full", settings=settings)
         _ctx, budget, _info = self.context.budget_for(model)
@@ -2888,11 +3724,19 @@ class AgentManager:
         log.info("model %s: window too small for the full tool set; using the minimal set", model)
         return small if estimate_tokens(json.dumps(small, ensure_ascii=False)) <= room else None
 
-    @staticmethod
-    def _tool_tokens(model: str, tool_list: list[dict[str, Any]] | None) -> int:
-        """What the tool list costs in the window: Kiwi Mind reads one manual line per tool, not the JSON schemas."""
+    def _tool_tokens(
+        self, model: str, tool_list: list[dict[str, Any]] | None, model_info: dict[str, Any] | None = None,
+    ) -> int:
+        """Reserve room for the tool definitions that this model's template receives."""
         if not tool_list:
             return 0
+        if _native_mind(model, model_info):
+            count = self.llm.native_schema_tokens(tool_list)
+            if count is not None:
+                return count
+            # JSON fields and their punctuation survive the native template. Budget the
+            # actual advertised schemas, with room for its function wrappers.
+            return estimate_tokens(json.dumps(tool_list, ensure_ascii=False, separators=(",", ":"))) + 6 * len(tool_list)
         if model == KIWIMIND:
             return estimate_tokens(manual_text(tool_list))
         return estimate_tokens(json.dumps(tool_list, ensure_ascii=False))
@@ -2967,7 +3811,7 @@ class AgentManager:
             attachments=bool(turn.attachments),
             plan_kinds=[step.kind for step in steps],
             plan_steps=len(steps),
-        ))
+        ), direct_image=turn.direct_image is not None)
         ready_part = self._ready_part(turn, settings)
         earlier_part = "" if ready_part else self._made_earlier(turn)
         tool_names = {
@@ -3039,6 +3883,10 @@ class AgentManager:
             return ""
         try:
             fitting = components.suggest(f"make {turn.message}" if turn.goal else turn.message)  # a goal asks for it to be made
+            if fitting is None and len(turn.message) <= 2048 and _HTML_BUILD_START.match(turn.message):
+                hinge = components.default_library().get(components.HINGED_PANEL)
+                if components.called_for(hinge, turn.message):
+                    fitting = hinge  # a structured HTML brief may be longer than generic component matching accepts
             turn.kit_called_for = fitting is not None and fitting.kind == components.KIT and (
                 fitting.name != "web/scene-3d" or components.scene_request(turn.message) is not None
             )
@@ -3174,7 +4022,13 @@ class AgentManager:
         if turn.adapter_task is None:
             if not self.llm.has_adapters(model):
                 return {}  # none loaded with this model (or it is still starting): nothing to pin
-            turn.adapter_task = adapters.task_of(prepared.messages)
+            messages = prepared.messages
+            if turn.attachments and _native_mind(model, prepared.model_info):
+                # Native attachment notes precede the request. Classify the user's own text.
+                latest_user = next((index for index in range(len(messages) - 1, -1, -1)
+                                    if messages[index].get("role") == "user"), len(messages))
+                messages = [*messages[:latest_user], {"role": "user", "content": turn.message}]
+            turn.adapter_task = adapters.task_of(messages)
         return {ADAPTER_TASK: turn.adapter_task}
 
     def _try_without_adapters(self, turn: Turn, model: str, prepared: PreparedContext) -> bool:
@@ -3233,7 +4087,7 @@ class AgentManager:
         if turn.facts is None or not (result.content or "").strip() or turn.abort.is_set():
             return result
         try:
-            facts = replace(turn.facts, tools_ran=len(turn.tools_ok))
+            facts = self._facts_now(turn)
             verdict = steer.review(result.content, facts, final=not result.tool_calls)
         except Exception:  # reading must never break a reply
             log.warning("turn %s: sense review failed", turn.conversation_id, exc_info=True)
@@ -3302,18 +4156,23 @@ class AgentManager:
 
     def _answer_anyway(
         self, turn: Turn, model: str, prepared: PreparedContext, tool_list: list[dict[str, Any]] | None,
-        text_mode: bool,
+        text_mode: bool, *, repo_answer: bool = False,
     ) -> None:
         """The turn produced no words at all: ask once more for a plain answer, and if the
         model still says nothing, say so honestly instead of leaving an empty reply."""
         text = ""
         try:
-            prepared = self.context.extend(
-                prepared, turn.conversation_id, model, turn.system_prompt, turn_context=turn.turn_context
-            )
+            nudge = prompts.ANSWER_NOW
+            if repo_answer:
+                nudge += (" Name relevant source files by their workspace-relative paths, preserving the exact "
+                          "directories and filenames from the successful read tool arguments.")
+            else:
+                prepared = self.context.extend(
+                    prepared, turn.conversation_id, model, turn.system_prompt, turn_context=turn.turn_context
+                )
             turn.emit("status", {"phase": "thinking", "label": "Putting the answer together"})
             result = self._stream_with_recovery(
-                turn, model, prepared, tool_list, 1, text_mode=text_mode, nudge=prompts.ANSWER_NOW, cool=True
+                turn, model, prepared, tool_list, 1, text_mode=text_mode, nudge=nudge, cool=True, answer_only=repo_answer,
             )
             self._record_usage(turn, result, prepared)
             text = (result.content or "").strip()
@@ -3329,7 +4188,7 @@ class AgentManager:
             turn.emit("delta", {"text": text})
         message = self.db.add_message(turn.conversation_id, "assistant", text, model=model, meta=meta)
         turn.last_message_id = message["id"]
-        turn.reply_text = text
+        turn.reply_text = "\n".join(filter(None, (turn.reply_text.strip(), text)))
 
     def _answer_late_notes(self, turn: Turn, settings: dict[str, Any]) -> None:
         """A steering note reached the turn after its last generation had read the chat. It is answered here, as
@@ -3391,6 +4250,12 @@ class AgentManager:
             workspace_block = prompts.WORKSPACE_TEMP_BLOCK  # no path: the same text in every temporary chat
         else:
             workspace_block = prompts.WORKSPACE_BLOCK.format(workspace=config.display_path(workspace)) if workspace else ""
+        if _native_mind(model, model_info):
+            enabled = bool(settings.get("agent_enabled", True))
+            permissions = (prompts.NATIVE_MANUAL if settings.get("autonomy") == "supervised"
+                           else prompts.NATIVE_AUTOMATIC) if enabled else prompts.NATIVE_TOOLS_DISABLED
+            return prompts.NATIVE_SYSTEM.format(workspace_block=workspace_block, permissions=permissions,
+                                                user_block=user_block)
         if not settings.get("agent_enabled", True):
             tools_block = prompts.TOOLS_DISABLED_BLOCK
         elif model_info is not None and not model_info.get("tools"):
@@ -3410,8 +4275,9 @@ class AgentManager:
         usage = result.usage
         if not usage:
             return
-        if prepared is not None and turn.model:
-            self.context.note_usage(turn.model, prepared.raw_sum, int(usage.get("prompt_tokens") or 0))
+        if prepared is not None and turn.model and not turn.direct_image:
+            charge = 0 if result.tools_disabled else turn.native_tool_charge
+            self.context.note_usage(turn.model, prepared.raw_sum, max(0, int(usage.get("prompt_tokens") or 0) - charge))
         turn.has_usage = True
         turn.usage_prompt += int(usage.get("prompt_tokens") or 0)
         turn.usage_completion += int(usage.get("completion_tokens") or 0)
@@ -3439,12 +4305,15 @@ class AgentManager:
 
     # --- tools & approvals -------------------------------------------------
 
-    def _handle_tool_call(self, turn: Turn, call: dict[str, Any], settings: dict[str, Any]) -> ToolResult:
+    def _handle_tool_call(
+        self, turn: Turn, call: dict[str, Any], settings: dict[str, Any], *, automatic_workspace: Path | None = None,
+    ) -> ToolResult:
         """Single-call convenience wrapper (see _handle_tool_calls)."""
-        return self._handle_tool_calls(turn, [call], settings)[0]
+        return self._handle_tool_calls(turn, [call], settings, automatic_workspace=automatic_workspace)[0]
 
     def _handle_tool_calls(
-        self, turn: Turn, calls: list[dict[str, Any]], settings: dict[str, Any]
+        self, turn: Turn, calls: list[dict[str, Any]], settings: dict[str, Any], *, recover_reads: bool = False,
+        written_html: set[str] | None = None, automatic_workspace: Path | None = None,
     ) -> list[ToolResult]:
         """Validate, approve and run one round of tool calls.
 
@@ -3460,8 +4329,14 @@ class AgentManager:
         def run_one(item: dict[str, Any]) -> tuple[ToolResult, int]:
             started = time.monotonic()
             name, args = item["name"], item["args"]
+            if item.get("cwd_from_request"):
+                try:
+                    self._check_command_directory(turn, self._workspace(turn.conversation_id), Path(args["cwd"]))
+                except ValueError as exc:
+                    return ToolResult(ok=False, content=str(exc), preview="Working directory changed"), 0
+            workspace = item["workspace"] or self._workspace(turn.conversation_id)
             context = ToolContext(
-                workspace=item["workspace"] or self._workspace(turn.conversation_id),
+                workspace=workspace,
                 memory=self.memory,
                 search=self.search,
                 conversation_id=turn.conversation_id,
@@ -3472,10 +4347,17 @@ class AgentManager:
                 must_mention=turn.must_mention,
                 deep=turn.own_search,
                 settings=self._settings(),
-                look=self._look_options(turn, turn.finished_kit, args.get("path") or "") if name == "look_at_page" else None,
-                replace=self._replaceable(turn, name, args, item["workspace"] or self._workspace(turn.conversation_id)),
+                look=self._look_options(turn, workspace, args["path"], turn.finished_kit) if name == "look_at_page" else None,
+                replace=self._replaceable(turn, name, args, workspace),
             )
-            if tools.TOOL_SPECS[name].risk == "write":  # every file change stays undoable
+            risk = tools.TOOL_SPECS[name].risk
+            if recover_reads and risk in ("write", "exec"):
+                # Even a failed command can already have changed a source file.
+                turn.evidence_epoch += 1
+                turn.successful_evidence_calls.clear()
+                turn.repo_scope = None
+                turn.repo_source_reads.clear()
+            if risk == "write":  # every file change stays undoable
                 checkpoints.snapshot_call(self.data_dir, context.workspace, name, args, turn.conversation_id)
             elif item["decision"] is not None and item["decision"].targets:  # and what a command changes or removes
                 checkpoints.snapshot_command(self.data_dir, context.workspace, name, item["decision"].targets,
@@ -3487,12 +4369,34 @@ class AgentManager:
         def record(item: dict[str, Any], result: ToolResult, duration: int) -> None:
             result = guard.postprocess(item["name"], item["args"], result, turn.safety)
             result = library.page_output(self._library(), item["name"], result, turn.page_limit)
+            repo_read = item.get("repo_read")
+            if repo_read or (recover_reads and item["name"] in ("analyze_table", "calculate")):
+                workspace = item["workspace"]
+                key = (workspace.root, item["signature"])
+                stamps = item.get("source_stamps")
+                meta = result.meta or {}
+                usable = result.ok and (not stamps or stamps == _file_stamps(workspace, item["source_paths"]))
+                if repo_read:
+                    usable = (usable and bool(meta.get("lines")) and bool(result.content.strip())
+                              and not (meta.get("guard") or meta.get("paged"))
+                              and not result.content.endswith("\n… [batch truncated]"))
+                if usable:
+                    turn.successful_evidence_calls[key] = item["id"]
+                    if repo_read:
+                        args = item["args"]
+                        complete = (item["name"] == "read_file" and args.get("start") in (None, 1)
+                                    and args.get("end") is None)
+                        for stamp in stamps:
+                            turn.repo_source_reads[stamp[0]] = (stamp, item["id"] if complete else None)
+                else:
+                    turn.successful_evidence_calls.pop(key, None)
             outcomes[item["id"]] = result, duration
 
         def prepare(index: int, call: dict[str, Any]) -> dict[str, Any]:
             self._raise_if_aborted(turn)
             cut_off = turn.truncated_calls and index == len(calls) - 1
-            item = self._prepare_tool_call(turn, call, settings, cut_off=cut_off)
+            item = self._prepare_tool_call(turn, call, settings, cut_off=cut_off, native=recover_reads,
+                                           automatic_workspace=automatic_workspace)
             prepared_calls.append(item)
             return item
 
@@ -3569,6 +4473,9 @@ class AgentManager:
             turn.tool_calls_made += 1
             if result.ok:
                 turn.tools_ok.append(item["name"])
+                spec = tools.TOOL_SPECS.get(item["name"])
+                if spec is None or spec.risk != "read":
+                    turn.authored.extend("".join(text.split()) for text in _texts(item["args"]))
                 if item["name"] == "note" and item["args"].get("action") in ("save", "append"):
                     added = str(item["args"].get("content") or "").strip() if item["args"].get("action") == "append" else ""
                     turn.done_note = (f"{result.content.rstrip('.')}: {added}." if added and len(added) <= 200
@@ -3600,6 +4507,11 @@ class AgentManager:
                 self._note_changed(turn, item)
                 if item["name"] in plan.WRITE_TOOLS and item["name"] != "convert_document":
                     result = self._check_written(turn, item, result)
+                    if written_html is not None and not item["location"]:
+                        meta = result.meta or {}
+                        path = meta.get("path")
+                        if path in turn.pages.pages and not meta.get("syntax_error"):
+                            written_html.add(path)
             if item["notes"]:  # show small models how their call was corrected
                 result = replace(result, content=f"{result.content}\n[Kiwibro fixed this call: {'; '.join(item['notes'][:4])}]")
             if item["location"] and result.ok:  # ran in a folder the user named, outside the workspace
@@ -3624,7 +4536,61 @@ class AgentManager:
                 result = replace(result, content=f"{result.content}\n{progress}")
             self._record_tool_result(turn, item["id"], item["name"], result, duration, item.get("args"),
                                      workspace=item.get("workspace"))
+        if recover_reads:
+            self._recover_missing_reads(turn, finished)
         return [result for _, result, _ in finished]
+
+    def _recover_missing_reads(self, turn: Turn, finished: list[tuple[dict[str, Any], ToolResult, int]]) -> None:
+        """Provide one real workspace inventory after a read proves a path is missing."""
+        candidate: tuple[Workspace, Path] | None = None
+        for item, result, _ in finished:
+            missing = (result.meta or {}).get("missing_path")
+            workspace = item["workspace"]
+            if not missing or workspace is None or item["location"]:
+                continue
+            try:
+                path = workspace.resolve(missing)
+            except (SandboxError, OSError, RuntimeError):
+                continue
+            turn.missing_reads.add(path)
+            if candidate is None:
+                candidate = workspace, path
+        if candidate is None or turn.checked_missing_read_folder:
+            return
+        settings = self._settings()
+        if not settings.get("agent_enabled", True) or tools.permission_mode(settings, "list_files") == "deny":
+            return
+        workspace, path = candidate
+        try:
+            root = workspace.root
+            if self._workspace(turn.conversation_id).root != root:
+                return
+            ancestor = next((parent for parent in path.parents if parent.is_relative_to(root) and parent.is_dir()), None)
+            if ancestor is None:
+                return
+            args = {"path": workspace.public(ancestor)}
+            if turn.plan is not None and turn.plan.route("list_files", args, workspace):
+                return
+        except (OSError, RuntimeError):
+            return
+        turn.checked_missing_read_folder = True
+        if not turn.tool_signatures.get(tools.tool_call_signature("list_files", args)):
+            self._raise_if_aborted(turn)
+            self._call_first(turn, "list_files", args)
+
+    @staticmethod
+    def _repeated_missing_read(turn: Turn, name: str, args: dict[str, Any], workspace: Workspace) -> bool:
+        if not turn.missing_reads or name not in ("read_file", "read_files"):
+            return False
+        paths = [args["path"]] if name == "read_file" else args["paths"]
+        try:
+            for path in paths:
+                resolved = workspace.resolve(path)
+                if resolved in turn.missing_reads and not resolved.exists():
+                    return True
+        except (SandboxError, OSError, RuntimeError):
+            pass
+        return False
 
     def _advance_plan(self, turn: Turn, finished: list[tuple[dict[str, Any], ToolResult, int]]) -> str:
         """Tick off the plan steps this round completed; the progress line ('' if none)."""
@@ -3680,8 +4646,48 @@ class AgentManager:
         if changed:
             item["notes"] = [*item["notes"], f"searched for \"{fixed}\" so the query names its subject"]
 
+    @staticmethod
+    def _check_command_directory(turn: Turn, workspace: Workspace, relative: Path) -> None:
+        if turn.steering_received:
+            raise ValueError("The request changed. Give run_command an explicit cwd.")
+        try:
+            root = workspace.root
+            if str(root) != turn.safety.get("workspace"):
+                raise ValueError("The workspace changed. Give run_command an explicit cwd.")
+            directory = workspace.resolve(relative, must_exist=True)
+            if directory == root / relative and directory.is_dir():
+                return
+        except (SandboxError, OSError, RuntimeError):
+            pass
+        raise ValueError("The named working directory must be an existing folder inside this workspace.")
+
+    def _requested_command_cwd(self, turn: Turn, args: dict[str, Any]) -> str | None:
+        command = args.get("command")
+        if ("cwd" in args or not isinstance(command, str) or not 0 < len(command) <= 4000
+                or command != command.strip() or any(char in command for char in "\r\n`")):
+            return None
+        directories = _command_directories(turn.message, command)
+        if all(directory is None for directory in directories):
+            return None
+        relative_paths = set()
+        for directory in directories:
+            source = (directory or "").strip()
+            quoted = len(source) >= 2 and source[0] in ("`", "'", '"') and source[-1] == source[0]
+            value = source[1:-1] if quoted else source
+            path = Path(value)
+            if (not re.fullmatch(r"[A-Za-z0-9_./ -]+" if quoted else r"[A-Za-z0-9_./-]+", value)
+                    or value != value.strip() or path.is_absolute() or ".." in path.parts):
+                raise ValueError("The command's working directory is ambiguous or outside the workspace. Specify cwd.")
+            relative_paths.add(path)
+        if len(relative_paths) != 1:
+            raise ValueError("The request names more than one working directory for this command. Specify cwd.")
+        relative, = relative_paths
+        self._check_command_directory(turn, self._workspace(turn.conversation_id), relative)
+        return relative.as_posix()
+
     def _prepare_tool_call(
-        self, turn: Turn, call: dict[str, Any], settings: dict[str, Any], *, cut_off: bool = False
+        self, turn: Turn, call: dict[str, Any], settings: dict[str, Any], *, cut_off: bool = False, native: bool = False,
+        automatic_workspace: Path | None = None,
     ) -> dict[str, Any]:
         """Rescue, validate, safety-check and approve one call (no execution)."""
         rescued = toolcall.prepare_call(call, tools.TOOL_SPECS)
@@ -3739,7 +4745,12 @@ class AgentManager:
         try:
             if rescued.error or spec is None:
                 raise ValueError(rescued.error or f"unknown tool: {name}")
-            item["args"] = tools.validate_args(name, rescued.args)
+            if native and name == "run_command" and not cut_off and not rescued.damaged:
+                cwd = self._requested_command_cwd(turn, rescued.args)
+                if cwd is not None:
+                    item["args"] = {**rescued.args, "cwd": cwd}
+                    item["cwd_from_request"] = True
+            item["args"] = tools.validate_args(name, item["args"])
             self._anchor_searches(turn, item)
         except ValueError as exc:
             if cut_off and spec is not None and spec.risk in ("write", "exec") and not (turn.text_calls and not rescued.damaged):
@@ -3749,6 +4760,15 @@ class AgentManager:
             # Small models fix calls far better when shown the exact valid usage.
             message = toolcall.correction(spec, str(exc)) if spec is not None else f"Error: {exc}"
             return refuse_shown(message, message.splitlines()[0], "read")
+        if name == "delegate" and (model := _named_delegate(turn.message)):
+            chosen = item["args"]["model"]
+            if chosen and chosen != model:
+                return refuse_shown(
+                    f"Delegation is restricted to {model} by the user's request. "
+                    "If that model is unavailable, report that to the user.",
+                    f"Delegation restricted to {model}", spec.risk,
+                )
+            item["args"]["model"] = model  # An omitted model would otherwise trigger automatic selection.
         # Repaired JSON would save a truncated file. A call read out of the reply's text whose JSON closed
         # by itself is whole: the model wrote it and then ran on to the length limit, and refusing it cost
         # a chat its one right call. A call from the engine may have been closed by the engine, so it stays refused.
@@ -3762,25 +4782,64 @@ class AgentManager:
         if pacing:
             return refuse_shown(pacing, pacing.split(":")[0], spec.risk)
         workspace, state = self._workspace(turn.conversation_id), turn.safety
+        if item.get("cwd_from_request"):
+            try:
+                self._check_command_directory(turn, workspace, Path(item["args"]["cwd"]))
+            except ValueError as exc:
+                return refuse_shown(str(exc), "Working directory changed", spec.risk)
+            workspace = Workspace(workspace.root)
+        if automatic_workspace is not None and workspace.root != automatic_workspace:
+            return refuse_shown("The workspace changed before the automatic check.", "Workspace changed", spec.risk)
+        if automatic_workspace is not None and turn.steering_received:
+            return refuse_shown("The user sent a new instruction before the automatic check.", "Steered", spec.risk)
         safe = safemode.gate(self.db, turn.conversation_id, name)
         if safe.refusal:  # a safe copy refuses some tools whatever the autonomy setting says
             return refuse_shown(f"Error: {safe.refusal}", safe.refusal, spec.risk)
         route = None if safe.active else turn.routes.get(item["id"]) or (
             turn.plan.route(name, item["args"], workspace) if turn.plan is not None else None)
+        if automatic_workspace is not None and route is not None:
+            return refuse_shown("The automatic check must stay in this workspace.", "Workspace changed", spec.risk)
         if route is not None:  # a file or folder the user named outside the workspace
             workspace, item["args"], item["location"] = route.workspace, route.args, route.shown
             turn.safety.setdefault("counters", {"writes": 0, "deletes": 0})  # shared by the copy below
             state = {**turn.safety, "workspace": str(workspace.root)}
         elif name in plan.ROUTED_TOOLS and isinstance(item["args"].get("path"), str):
             try:  # outside the workspace and not named by the user: refuse now, never ask for a call that cannot run
-                workspace.resolve(item["args"]["path"])
+                resolved = workspace.resolve(item["args"]["path"])
+                if automatic_workspace is not None and resolved != automatic_workspace / item["args"]["path"]:
+                    return refuse_shown("The directory changed before the automatic check.", "Directory changed", spec.risk)
             except SandboxError as exc:
                 return refuse_shown(f"Error: {exc}. {prompts.OUTSIDE_HINT}", str(exc), spec.risk)
         item["workspace"] = workspace
+        current_settings = self._settings()
         decision = safety.decide(
-            self._settings(), name, item["args"], workspace=workspace, turn_state=state, risk=spec.risk
+            current_settings, name, item["args"], workspace=workspace, turn_state=state, risk=spec.risk
         )
+        if automatic_workspace is not None and (
+            current_settings.get("tool_profile") not in (None, "auto") or not current_settings.get("agent_enabled", True)
+            or tools.permission_mode(current_settings, name) != "auto"
+            or decision.mode != "auto"
+        ):
+            return refuse_shown("The automatic check requires Auto permission.", "Automatic check skipped", spec.risk)
+        if (decision.mode != "deny" and route is None
+                and self._repeated_missing_read(turn, name, item["args"], workspace)):
+            stopped = refuse_shown(
+                "This path is still missing. Use the observed workspace paths or report what could not be found.",
+                "Repeated missing read stopped", spec.risk,
+            )
+            stopped["result"].meta["repeated_missing_read"] = True
+            return stopped
         requires = decision.mode == "ask"
+        if turn.scheduled and name == "schedule":  # whatever its permission: an unattended run never plans more of them
+            return refuse_shown(
+                "A scheduled run cannot change scheduled prompts. Answer the prompt itself.",
+                "Schedules are not changed by a scheduled run", spec.risk,
+            )
+        if requires and turn.scheduled:
+            return refuse_shown(
+                "This scheduled run cannot ask for approval; say what you would have done.",
+                "Approval unavailable in a scheduled run", spec.risk,
+            )
         # "Allow in this chat" covers the same kind of step only, and never one that can destroy data.
         allowed_here = requires and decision.can_always and decision.allow_key in self._chat_allowed.get(
             turn.conversation_id, ()
@@ -3806,14 +4865,38 @@ class AgentManager:
             preview = "Tool disabled" if decision.source == "permission" else "Blocked by a safety check"
             return refuse(decision.denial_text(), preview)
         signature = tools.tool_call_signature(name, item["args"], conversation_id=turn.conversation_id)
+        repo_scope = turn.repo_scope
+        repo_read = (repo_scope is not None and (native or automatic_workspace is not None)
+                     and name in ("read_file", "read_files") and str(workspace.root) == turn.safety.get("workspace"))
+        if route is None and (repo_read or (native and name == "analyze_table")):
+            paths = item["args"]["paths"] if name == "read_files" else [item["args"]["path"]]
+            stamps = _file_stamps(workspace, paths)
+            if stamps and (not repo_read or all(stamp[0].is_relative_to(repo_scope) for stamp in stamps)):
+                item["repo_read"] = repo_read
+                item["source_stamps"], item["source_paths"] = stamps, paths
+                signature = f"{signature}:{turn.evidence_epoch}:{stamps!r}"
+        item["signature"] = signature
         seen = turn.tool_signatures.get(signature, 0)
         turn.tool_signatures[signature] = seen + 1
-        if seen >= 2:
-            return refuse(
-                "Error: this exact tool call was already made twice this turn with the "
-                "same arguments. Use the earlier result, change the arguments, or move on.",
-                "Duplicate tool call stopped",
-            )
+        observed = turn.successful_evidence_calls.get((workspace.root, signature))
+        stable = (observed is not None and not requires and not turn.steering_received
+                  and not _REQUESTED_REPEAT.search(turn.message))
+        stable_table_repeat = stable and name == "analyze_table" and bool(item.get("source_stamps"))
+        stable_repo_repeat = stable and item.get("repo_read") and observed in turn.visible_repo_reads
+        if stable_repo_repeat or stable_table_repeat or seen >= 2:
+            message = ("Error: this exact tool call was already made twice this turn with the "
+                       "same arguments. Use the earlier result, change the arguments, or move on.")
+            if stable_repo_repeat:
+                message = "This exact source read already succeeded and the source is unchanged. Use the earlier result."
+            elif stable_table_repeat:
+                message = "This exact table analysis already succeeded for the unchanged file. Use the earlier result."
+            stopped = refuse(message, "Duplicate tool call stopped")
+            table_workflow = name == "analyze_table" or (name == "calculate" and "analyze_table" in turn.tools_ok)
+            if table_workflow and observed:
+                stopped["result"].meta["repeated_table_result"] = True
+            if stable_repo_repeat:
+                stopped["result"].meta["repeated_repo_read"] = True
+            return stopped
         if requires:
             allow_key = decision.allow_key if decision.can_always else None
             if not self._request_approval(turn, name, spec.risk, shown_args, decision.payload(), allow_key=allow_key):
@@ -3985,7 +5068,7 @@ class AgentManager:
                 )
                 turn.last_message_id = message["id"]
             self._insert_usage(turn, turn.model or "")
-            turn.emit(
+            turn.finish(
                 "done",
                 {
                     "message_id": turn.last_message_id or turn.user_message_id,
@@ -4011,7 +5094,7 @@ class AgentManager:
                 turn.last_message_id = saved["id"]
             self._insert_usage(turn, turn.model or "")
             recoverable = code in ("connection", "timeout", "stream", "server", "no_model")
-            turn.emit(
+            turn.finish(
                 "error",
                 {"message": message, "code": code, "recoverable": recoverable},
             )

@@ -36,9 +36,11 @@ from xml.etree import ElementTree
 log = logging.getLogger(__name__)
 
 MAX_IMAGE_SIDE = 1024  # keeps screenshots legible while bounding vision tokens
+MAX_RASTER_PIXELS = 32_000_000  # cap full decode before downscaling the direct native image
 MAX_FRAMES = 6
 TOOL_TIMEOUT_S = 30
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+RASTER_HEADER_BYTES = 18
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
 AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".opus", ".aac"}
 ATTACHMENTS_DIR = "attachments"
@@ -84,12 +86,34 @@ def media_kind(path: str | Path) -> str:
 # --- images ------------------------------------------------------------------------
 
 
-def shrink_image(data: bytes, max_side: int = MAX_IMAGE_SIDE) -> tuple[bytes, str] | None:
+def is_raster_header(header: bytes) -> bool:
+    """Recognize supported raster signatures from a bounded prefix, irrespective of the filename."""
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return header[8:16] == b"\x00\x00\x00\rIHDR"
+    if header.startswith(b"\xff\xd8\xff"):
+        return True
+    if header.startswith((b"II*\x00", b"MM\x00*")) and len(header) >= 8:
+        return int.from_bytes(header[4:8], "little" if header[:2] == b"II" else "big") >= 8
+    if header[:6] in (b"GIF87a", b"GIF89a") and len(header) >= 13:
+        screen = header[6:13]
+        # The marker alone can be legitimate text. Check the binary screen descriptor.
+        return bool(screen[4] & 0x80 or b"\x00" in screen)
+    if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return header[12:16] in (b"VP8 ", b"VP8L", b"VP8X")
+    return (header[:2] == b"BM" and header[6:10] == b"\x00\x00\x00\x00"
+            and int.from_bytes(header[14:18], "little") in (12, 40, 52, 56, 64, 108, 124))
+
+
+def shrink_image(data: bytes, max_side: int = MAX_IMAGE_SIDE, *, strict_raster: bool = False) -> tuple[bytes, str] | None:
     """Downscale to ``max_side`` px as JPEG/PNG (Pillow, else ImageMagick); None if neither can."""
+    if strict_raster and not is_raster_header(data[:RASTER_HEADER_BYTES]):
+        return None
     Image = _pillow()  # noqa: N806
     if Image is not None:
         try:
             with Image.open(io.BytesIO(data)) as image:
+                if strict_raster and (image.width * image.height > MAX_RASTER_PIXELS or getattr(image, "is_animated", False)):
+                    return None
                 image.load()
                 if max(image.size) <= max_side and image.format in ("JPEG", "PNG"):
                     return data, f"image/{image.format.lower()}"
@@ -106,6 +130,8 @@ def shrink_image(data: bytes, max_side: int = MAX_IMAGE_SIDE) -> tuple[bytes, st
                 return png.getvalue(), "image/png"
         except Exception:  # corrupt/unsupported for Pillow: try ImageMagick
             log.debug("Pillow could not shrink image", exc_info=True)
+    if strict_raster:
+        return None
     convert = shutil.which("magick") or shutil.which("convert")
     if convert:
         shrunk = _run([convert, "-", "-resize", f"{max_side}x{max_side}>", "-strip", "png:-"], data)

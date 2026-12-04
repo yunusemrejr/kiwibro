@@ -29,8 +29,9 @@ import hashlib
 import json
 import re
 import threading
+import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Mapping
 
@@ -224,6 +225,7 @@ _ARITHMETIC = re.compile(r"\d\s*[+*/^%×÷]\s*\d|\d\s+-\s+\d")
 # it re-prefills the whole conversation (measured on CPU: a ~91% matching prompt
 # took 90 s, the same as cold). Auto mode only changes its mind while that is cheap.
 SWITCH_PREFILL_TOKENS = 1500
+SWITCH_PREFILL_S = 10.0  # a machine that reads prompts fast may switch on longer ones
 
 
 def wants_reasoning(mode: str | None, message: str = "") -> bool:
@@ -237,7 +239,9 @@ def wants_reasoning(mode: str | None, message: str = "") -> bool:
     return len(text) >= 280 or "```" in text or bool(_THINK_HINTS.search(text) or _ARITHMETIC.search(text))
 
 
-def turn_reasoning(mode: str | None, message: str, *, previous: bool | None, prompt_tokens: int) -> bool:
+def turn_reasoning(
+    mode: str | None, message: str, *, previous: bool | None, prompt_tokens: int, limit: int = SWITCH_PREFILL_TOKENS,
+) -> bool:
     """The thinking decision for a whole turn (every round of it uses the same one).
 
     In ``auto`` mode a change from the conversation's previous decision is only
@@ -246,7 +250,7 @@ def turn_reasoning(mode: str | None, message: str, *, previous: bool | None, pro
     wanted = wants_reasoning(mode, message)
     if mode in ("on", "off") or previous is None or wanted == previous:
         return wanted
-    return wanted if prompt_tokens <= SWITCH_PREFILL_TOKENS else previous
+    return wanted if prompt_tokens <= limit else previous
 
 
 # Utility and helper calls never think where the model allows it. Sent even when LM
@@ -335,6 +339,36 @@ def _default_tokens(message: Mapping[str, Any]) -> int:
     return message_tokens(dict(message))
 
 
+@dataclass
+class PrefixMemo:
+    """Work already done on the stable message objects of one active turn."""
+
+    messages: tuple[dict[str, Any], ...] = field(default=(), repr=False)
+    digests: list[str] = field(default_factory=list)
+    tokens: list[int] = field(default_factory=list)
+    salt: str = ""
+
+
+# A server that sleeps (the engine starts it with --sleep-idle-seconds 1800) has dropped its cache.
+HELD_FOR_S = 1500.0
+
+
+def top_salt(tools: list[dict[str, Any]] | None, options: Mapping[str, Any] | None) -> str:
+    """What a template renders into the top of the prompt besides message 0: the tool list and switches."""
+    return _digest({"tools": tools, "options": dict(options or {})}) if tools or options else ""
+
+
+@dataclass(frozen=True)
+class HeldTop:
+    """The top of the prompt a one-slot server read last. The tool block and the thinking switch both sit
+    there, so a request that changes either makes the server read its whole prompt again."""
+
+    salt: str
+    thinking: bool | None  # the template's thinking switch; None when the request did not set it
+    server: int
+    at: float
+
+
 class PrefixTracker:
     """Estimates how much of each request the server can serve from its KV cache.
 
@@ -349,7 +383,36 @@ class PrefixTracker:
         self._slots = max(1, slots)
         self._token_fn = token_fn or _default_tokens
         self._recent: dict[str, deque[list[str]]] = {}
+        self._held: dict[str, HeldTop] = {}
         self._lock = threading.Lock()
+
+    def hold(
+        self, model: str, tools: list[dict[str, Any]] | None, options: Mapping[str, Any] | None,
+        server: int | None, *, now: float | None = None,
+    ) -> None:
+        """Note the top of the prompt ``server`` has just read for ``model`` (a finished request or warm-up)."""
+        with self._lock:
+            if server is None:
+                self._held.pop(model, None)
+                return
+            switch = (dict(options or {}).get("chat_template_kwargs") or {}).get("enable_thinking")
+            self._held[model] = HeldTop(
+                top_salt(tools, options), switch if isinstance(switch, bool) else None, server,
+                time.monotonic() if now is None else now,
+            )
+
+    def release(self, model: str) -> None:
+        """A request is going out: until it ends, what the server holds is not known."""
+        with self._lock:
+            self._held.pop(model, None)
+
+    def held(self, model: str, server: int | None, *, now: float | None = None) -> HeldTop | None:
+        """The top ``server`` still holds for ``model``; None after a restart, a long idle spell or a failure."""
+        with self._lock:
+            top = self._held.get(model)
+        if top is None or server is None or top.server != server:
+            return None
+        return top if (time.monotonic() if now is None else now) - top.at <= HELD_FOR_S else None
 
     def observe(
         self,
@@ -357,12 +420,33 @@ class PrefixTracker:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         options: Mapping[str, Any] | None = None,
+        *,
+        memo: PrefixMemo | None = None,
     ) -> dict[str, int]:
+        """Observe a request, optionally reusing estimates for turn-owned messages.
+
+        The caller supplying a memo replaces message objects when their contents
+        change. It owns the memo and discards it at the end of the turn.
+        """
         # Templates render the tool list and switches such as reasoning into the
         # system block, so they belong to message 0.
-        salt = _digest({"tools": tools, "options": dict(options or {})}) if tools or options else ""
-        digests = [_digest(message, salt if index == 0 else "") for index, message in enumerate(messages)]
-        tokens = [self._token_fn(message) for message in messages]
+        salt = top_salt(tools, options)
+        stable = 0
+        digests, tokens = [], []
+        if memo is not None:
+            for message, previous in zip(messages, memo.messages):
+                if message is not previous:
+                    break
+                stable += 1
+            digests = memo.digests[:stable]
+            tokens = memo.tokens[:stable]
+            if stable and salt != memo.salt:
+                digests[0] = _digest(messages[0], salt)
+        tail = messages[stable:] if stable else messages
+        digests.extend(_digest(message, salt if index == 0 else "") for index, message in enumerate(tail, start=stable))
+        tokens.extend(self._token_fn(message) for message in tail)
+        if memo is not None:
+            memo.messages, memo.digests, memo.tokens, memo.salt = tuple(messages), digests, tokens, salt
         with self._lock:
             history = self._recent.setdefault(model, deque(maxlen=self._slots))
             shared, match_at = 0, None
@@ -389,8 +473,10 @@ class PrefixTracker:
         with self._lock:
             if model is None:
                 self._recent.clear()
+                self._held.clear()
             else:
                 self._recent.pop(model, None)
+                self._held.pop(model, None)
 
 
 def server_reuse(timings: Mapping[str, float] | None) -> dict[str, int] | None:
@@ -659,6 +745,11 @@ class SpeedBook:
 
     def _update(self, book: dict[str, float], model: str, value: float) -> None:
         book[model] = value if model not in book else (1 - self._ALPHA) * book[model] + self._ALPHA * value
+
+    def switch_limit(self, model: str) -> int:
+        """Prompt tokens a thinking switch may have read again: SWITCH_PREFILL_S of this machine's measured
+        reading speed, and never less than the fixed allowance."""
+        return max(SWITCH_PREFILL_TOKENS, int(self.prefill_tps(model) * SWITCH_PREFILL_S))
 
     def prefill_tps(self, model: str) -> float:
         """Measured prompt-processing speed (pessimistic CPU default until measured)."""

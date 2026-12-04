@@ -13,6 +13,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from . import codebase, components, config, delegate, desktop, knowledge, pagecheck, prompts, research, safety
@@ -20,7 +21,7 @@ from .delegate import DelegateError
 from .desktop import DesktopError
 from .llm import LLMClient
 from .memory import MemoryEngine
-from .sandbox import MAX_WRITE_BYTES, TERMINALS, SandboxError, Workspace
+from .sandbox import MAX_WRITE_BYTES, TERMINALS, MissingPathError, SandboxError, Workspace
 from .search import BROWSE_MAX_LINKS, SearchEngine, SearchError
 
 log = logging.getLogger(__name__)
@@ -279,7 +280,10 @@ _SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="run_command",
-        description="Run a shell command in the workspace (60s limit, output capped).",
+        description=(
+            "Run a shell command in the workspace (60s limit, output capped). "
+            'Pass the working folder separately. For example, command="make test" and cwd="project".'
+        ),
         parameters=_schema(
             {
                 "command": _str("Command line to run"),
@@ -987,6 +991,12 @@ def get_spec(name: str) -> ToolSpec:
     return spec
 
 
+def _data_dir(ctx: ToolContext) -> Path | None:
+    """The data folder this app's database lives in; None leaves the choice to the callee."""
+    path = getattr(getattr(getattr(ctx, "memory", None), "db", None), "path", None)
+    return Path(path).expanduser().resolve().parent if path else None
+
+
 def summary_for(name: str, args: dict[str, Any]) -> str:
     spec = TOOL_SPECS.get(name)
     if spec is None:
@@ -1037,7 +1047,7 @@ AUTO_TOOLS = (
     "read_file", "list_files", "grep_files", "write_file", "replace_in_file",
     "run_command", "run_python", "study_file", "undo_changes", "component",
     "remember", "note", "recall", "task_board", "doc_search", "doc_read",
-    "describe_image", "delegate", "calculate", "workspace",
+    "describe_image", "delegate", "calculate", "workspace", "schedule",
 )
 
 
@@ -1199,7 +1209,7 @@ def validate_args(name: str, raw_args: dict[str, Any]) -> dict[str, Any]:
             "context_lines": _as_int(args.get("context_lines"), "context_lines", 0, 0, 3),
             "max_results": _as_int(args.get("max_results"), "max_results", 50, 1, 100),
         }
-    if name == "file_outline":
+    if name in ("file_outline", "look_at_page"):
         return {"path": _as_str(args.get("path"), "path")}
     if name == "write_file":
         return {
@@ -1466,7 +1476,10 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResul
     try:
         return _execute(name, args, ctx)
     except (SandboxError, SearchError, DesktopError, DelegateError, ValueError) as exc:
-        return ToolResult(ok=False, content=f"Error: {exc}", preview=_preview(f"Error: {exc}"))
+        message = f"Error: {exc}"
+        missing = name in ("read_file", "read_files", "analyze_table") and isinstance(exc, MissingPathError)
+        meta = {"missing_path": exc.path} if missing else {}
+        return ToolResult(ok=False, content=message, preview=_preview(message), meta=meta)
     except Exception:  # pragma: no cover - unexpected tool bugs must not kill the turn
         log.exception("tool %s failed", name)
         return ToolResult(ok=False, content="Error: the tool failed unexpectedly.", preview="Tool failed")
@@ -1609,8 +1622,10 @@ def _execute(name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if name == "read_files":
         paths: list[str] = args["paths"]
         result = ctx.workspace.read_file(paths[0], args.get("start"), args.get("end"), paths=paths)
-        return ToolResult(ok=True, content=result["content"], preview=_preview(result["content"]),
-                          meta={"paths": result.get("paths", paths), "lines": result["total_lines"]})
+        images = result.get("raster_images")
+        return ToolResult(ok=not images, content=result["content"], preview=_preview(result["content"]),
+                          meta={"paths": result.get("paths", paths), "lines": result["total_lines"],
+                                **({"raster_images": images} if images else {})})
     if name == "list_files":
         folder = args.get("path") or "."
         entries = ctx.workspace.list_files(folder)
@@ -1867,6 +1882,7 @@ def _execute_component(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             path=args.get("path"),
             conversation_id=ctx.conversation_id,
             replace=ctx.replace,
+            data_dir=_data_dir(ctx),  # the undo journal of this app's data, never the default folder's
         )
     return ToolResult(ok=True, content=content, preview=_preview(content))
 
