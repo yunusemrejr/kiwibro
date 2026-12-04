@@ -120,21 +120,24 @@ def test_retrieval_latency_500_memories_240_turns(tmp_path):
         recall.sense_vector(memory._vectors, reader, f'd_{i}', f'project {i} industrial manufacturing operations')
         for i in range(500)
     ]
-    t0 = time.perf_counter()
-    bm25 = recall.bm25_scores(['industrial', 'project', 'planning'], docs_tokens)
-    lex_ids = [f'd_{i}' for i in sorted(range(500), key=lambda i: -bm25[i])[:24]]
-    dense_scores = [(i, recall.cosine(q_vec, doc_vecs[i])) for i in range(500) if doc_vecs[i] is not None]
-    dense_ids = [f'd_{i}' for i, _ in sorted(dense_scores, key=lambda pair: -pair[1])[:12]]
-    fused = recall.rrf_fuse([lex_ids, dense_ids])
-    ranked = sorted(fused, key=lambda key: -fused[key])[:20]
-    recall.mmr_select(
-        ranked,
-        score_fn=lambda key: fused[key],
-        sim_fn=lambda a, b: recall.cosine(doc_vecs[int(a[2:])], doc_vecs[int(b[2:])]),
-        k=8,
-    )
-    ml_hot_ms = (time.perf_counter() - t0) * 1000
-    timings = f'ml_hot={ml_hot_ms:.2f}ms cold={cold:.2f}ms warm_max={warm:.2f}ms new_query={new_query:.2f}ms'
+    samples = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        bm25 = recall.bm25_scores(['industrial', 'project', 'planning'], docs_tokens)
+        lex_ids = [f'd_{i}' for i in sorted(range(500), key=lambda i: -bm25[i])[:24]]
+        dense_scores = [(i, recall.cosine(q_vec, doc_vecs[i])) for i in range(500) if doc_vecs[i] is not None]
+        dense_ids = [f'd_{i}' for i, _ in sorted(dense_scores, key=lambda pair: -pair[1])[:12]]
+        fused = recall.rrf_fuse([lex_ids, dense_ids])
+        ranked = sorted(fused, key=lambda key: -fused[key])[:20]
+        recall.mmr_select(
+            ranked,
+            score_fn=lambda key: fused[key],
+            sim_fn=lambda a, b: recall.cosine(doc_vecs[int(a[2:])], doc_vecs[int(b[2:])]),
+            k=8,
+        )
+        samples.append((time.perf_counter() - t0) * 1000)
+    ml_hot_ms = sorted(samples)[len(samples) // 2]
+    timings = f'ml_hot_median={ml_hot_ms:.2f}ms cold={cold:.2f}ms warm_max={warm:.2f}ms new_query={new_query:.2f}ms'
     print(timings)
     assert ml_hot_ms < 5.0, timings
     assert max(warm, new_query) < 250.0, timings
