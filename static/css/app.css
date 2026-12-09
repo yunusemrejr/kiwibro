@@ -1,10 +1,42 @@
 /* ==========================================================================
-   Kiwibro: the cut kiwifruit.
-   Flesh green marks live agent work. The golden core marks what needs you.
-   Seed near-black is the ink; the brown skin biases every grey and line.
-   Light theme "cut fruit", dark theme "feather night". Tokens are OKLCH.
-   Fonts are bundled in /static/fonts (SIL OFL); nothing loads from a network.
+   Kiwibro: Local Machine Workbench.
+   Light theme "Mineral Daylight": cool machined paper & aluminum rail.
+   Dark theme "Anodized Umber": warm walnut-charcoal chassis.
+   One kiwi-flesh green hue (136°) for live/OK state; signal ochre (54°) for
+   approval gates only. Fonts bundled in /static/fonts (SIL OFL, offline).
    ========================================================================== */
+
+@font-face {
+  font-family: "Host Grotesk";
+  src: url("/static/fonts/HostGrotesk-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Host Grotesk";
+  src: url("/static/fonts/HostGrotesk-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Host Grotesk";
+  src: url("/static/fonts/HostGrotesk-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Host Grotesk";
+  src: url("/static/fonts/HostGrotesk-BoldItalic.woff2") format("woff2");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
 
 @font-face {
   font-family: "Archivo";
@@ -12,22 +44,6 @@
   font-weight: 100 900;
   font-stretch: 62% 125%;
   font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Newsreader";
-  src: url("/static/fonts/Newsreader-Variable.woff2") format("woff2");
-  font-weight: 200 800;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Newsreader";
-  src: url("/static/fonts/Newsreader-Italic-Variable.woff2") format("woff2");
-  font-weight: 200 800;
-  font-style: italic;
   font-display: swap;
 }
 
@@ -47,158 +63,161 @@
   font-display: swap;
 }
 
-/* ---------- Tokens: light, "cut fruit" ----------------------------------- */
+/* ---------- Tokens: light, "Mineral Daylight" ---------------------------- */
 :root {
   color-scheme: light;
 
-  /* Archivo: interface. Newsreader: what Kiwibro writes back. Mono: code only. */
-  --font-sans: "Archivo", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-display: "Newsreader", Georgia, "Times New Roman", serif;
+  /* Host Grotesk: display, headings & wordmark. Archivo: prose & controls. Mono: code only. */
+  --font-display: "Host Grotesk", "Archivo", sans-serif;
+  --font-sans: "Archivo", "Host Grotesk", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --font: var(--font-sans);
   --mono: var(--font-mono);
 
-  /* Ground and ink */
-  --bg: oklch(0.985 0.006 110);
-  --bg-rail: oklch(0.962 0.010 106);
-  --surface: oklch(0.996 0.004 110);
-  --surface-2: oklch(0.952 0.012 104);
-  --surface-3: oklch(0.918 0.015 98);
-  --ink: oklch(0.205 0.014 92);
-  --ink-2: oklch(0.40 0.016 88);
-  --ink-3: oklch(0.50 0.016 84);
-  --border: oklch(0.895 0.014 98);
+  /* Ground and ink (living botanical sage-mist parchment — unmistakably Kiwibro, never gray-white or ivory) */
+  --bg: oklch(0.972 0.011 132);
+  --bg-rail: oklch(0.940 0.016 130);
+  --surface: oklch(0.994 0.005 132);
+  --surface-2: oklch(0.922 0.018 130);
+  --surface-3: oklch(0.888 0.020 130);
+  --ink: oklch(0.185 0.020 140);
+  --ink-2: oklch(0.365 0.018 138);
+  --ink-3: oklch(0.455 0.016 136);
+  --border: oklch(0.855 0.018 132);
 
-  /* Flesh green: live agent work (running, streaming, an active switch). */
-  --accent: oklch(0.46 0.125 140);
-  --live: oklch(0.72 0.17 130);
-  /* Golden core: needs you (approval, a question waiting). */
-  --need: oklch(0.84 0.15 86);
-  --need-ground: oklch(0.962 0.050 92);
-  --need-line: oklch(0.78 0.12 84);
-  --need-ink: oklch(0.40 0.09 74);
+  /* Single kiwi-flesh green (136°) — live agent work, active status, OK state only */
+  --accent: oklch(0.455 0.140 136);
+  --live: oklch(0.55 0.148 136);
+  /* Signal ochre (54°) — destructive/warning accents only */
+  --need: oklch(0.54 0.14 54);
+  --need-ground: oklch(0.948 0.014 130);
+  --need-line: oklch(0.76 0.020 132);
+  --need-ink: oklch(0.28 0.020 138);
   --sense-gold: var(--need-ink);
 
-  --bg-header: var(--bg);
+  --bg-header: var(--surface);
   --bg-sidebar: var(--bg-rail);
-  --bg-code: oklch(0.968 0.010 104);
+  --bg-code: oklch(0.950 0.012 132);
   --sheet: var(--surface);
-  --hover-subtle: oklch(0.205 0.014 92 / 0.05);
-  --hover-strong: oklch(0.205 0.014 92 / 0.09);
-  --bar-track: oklch(0.205 0.014 92 / 0.09);
-  --ring-track: oklch(0.205 0.014 92 / 0.14);
-  --scroll-thumb: oklch(0.205 0.014 92 / 0.16);
-  --scroll-thumb-hover: oklch(0.205 0.014 92 / 0.28);
-  --scrim-bg: oklch(0.20 0.02 90 / 0.36);
-  --dock-fade-end: oklch(0.985 0.006 110 / 0);
-  --bubble-bg: oklch(0.955 0.030 118);
-  --bubble-border: oklch(0.46 0.125 140 / 0.20);
+  --hover-subtle: oklch(0.185 0.020 140 / 0.048);
+  --hover-strong: oklch(0.185 0.020 140 / 0.088);
+  --bar-track: oklch(0.185 0.020 140 / 0.10);
+  --ring-track: oklch(0.185 0.020 140 / 0.16);
+  --scroll-thumb: oklch(0.185 0.020 140 / 0.16);
+  --scroll-thumb-hover: oklch(0.185 0.020 140 / 0.28);
+  --scrim-bg: oklch(0.16 0.018 138 / 0.34);
+  --dock-fade-end: oklch(0.972 0.011 132 / 0);
+  --bubble-bg: oklch(0.932 0.018 132);
+  --bubble-border: oklch(0.835 0.020 132);
 
   --text: var(--ink);
   --text-2: var(--ink-2);
   --muted: var(--ink-3);
-  --faint: oklch(0.52 0.015 84);
+  --faint: oklch(0.475 0.016 136);
   --line: var(--border);
-  --line-2: oklch(0.82 0.020 92);
-  --trail: oklch(0.64 0.022 90);
-  --field-line: oklch(0.62 0.022 90);
+  --line-2: oklch(0.765 0.020 132);
+  --trail: oklch(0.64 0.020 132);
+  --field-line: oklch(0.62 0.020 134);
 
   --green: var(--accent);
-  --green-bright: oklch(0.40 0.125 140);
-  --green-soft: oklch(0.42 0.120 140);
-  --green-deep: var(--bubble-bg);
-  --green-ink: oklch(0.985 0.006 110);
-  --green-dim: oklch(0.72 0.17 130 / 0.16);
-  --green-line: oklch(0.46 0.125 140 / 0.34);
+  --green-bright: oklch(0.41 0.132 136);
+  --green-soft: oklch(0.44 0.125 136);
+  --green-deep: oklch(0.945 0.028 136);
+  --green-ink: oklch(0.985 0.004 136);
+  --green-dim: oklch(0.455 0.132 136 / 0.11);
+  --green-line: oklch(0.455 0.132 136 / 0.32);
 
-  /* Brown skin: notes and memory */
-  --tan: oklch(0.50 0.065 70);
-  --tan-soft: oklch(0.44 0.065 68);
-  --tan-dim: oklch(0.50 0.065 70 / 0.10);
-  --tan-line: oklch(0.50 0.065 70 / 0.30);
+  /* Quiet slate-bronze secondary tone */
+  --tan: oklch(0.44 0.032 246);
+  --tan-soft: oklch(0.39 0.032 246);
+  --tan-dim: oklch(0.44 0.032 246 / 0.09);
+  --tan-line: oklch(0.44 0.032 246 / 0.26);
 
-  --orange: oklch(0.52 0.17 28);
-  --orange-soft: oklch(0.47 0.16 28);
-  --orange-dim: oklch(0.52 0.17 28 / 0.10);
+  --orange: oklch(0.51 0.175 26);
+  --orange-soft: oklch(0.46 0.165 26);
+  --orange-dim: oklch(0.51 0.175 26 / 0.10);
   --amber: var(--need-ink);
-  --amber-dim: oklch(0.84 0.15 86 / 0.22);
-  --red: oklch(0.52 0.17 28);
+  --amber-dim: oklch(0.55 0.145 54 / 0.13);
+  --red: oklch(0.51 0.175 26);
 
-  --radius: 12px;
-  --radius-sm: 8px;
-  --radius-xs: 5px;
+  --radius: 10px;
+  --radius-sm: 6px;
+  --radius-xs: 4px;
 
-  --shadow-1: 0 1px 2px oklch(0.2 0.02 90 / 0.06);
-  --shadow-2: 0 6px 20px oklch(0.2 0.02 90 / 0.09), 0 2px 6px oklch(0.2 0.02 90 / 0.05);
-  --shadow-pop: 0 18px 42px oklch(0.2 0.02 90 / 0.16), 0 3px 10px oklch(0.2 0.02 90 / 0.08);
+  --shadow-1: 0 1px 2px oklch(0.16 0.014 250 / 0.05);
+  --shadow-2: 0 6px 20px oklch(0.16 0.014 250 / 0.08), 0 1px 4px oklch(0.16 0.014 250 / 0.05);
+  --shadow-pop: 0 16px 38px oklch(0.16 0.014 250 / 0.14), 0 2px 8px oklch(0.16 0.014 250 / 0.07);
 
   --ease: cubic-bezier(0.2, 0.8, 0.25, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur: 0.16s;
+  --dur: 0.15s;
 }
 
-/* ---------- Tokens: dark, "feather night" -------------------------------- */
+/* ---------- Tokens: dark, "Anodized Umber" ------------------------------- */
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: oklch(0.20 0.020 60);
-  --bg-rail: oklch(0.175 0.020 58);
-  --surface: oklch(0.235 0.022 60);
-  --surface-2: oklch(0.275 0.024 62);
-  --surface-3: oklch(0.315 0.025 64);
-  --ink: oklch(0.935 0.016 96);
-  --ink-2: oklch(0.775 0.018 90);
-  --ink-3: oklch(0.645 0.018 84);
-  --border: oklch(0.325 0.022 62);
+  /* Warm anodized walnut-charcoal ground (hue 46° — never slate/blue/green dark slop) */
+  --bg: oklch(0.185 0.014 46);
+  --bg-rail: oklch(0.158 0.013 44);
+  --surface: oklch(0.224 0.015 46);
+  --surface-2: oklch(0.264 0.016 48);
+  --surface-3: oklch(0.305 0.017 50);
+  --ink: oklch(0.935 0.008 78);
+  --ink-2: oklch(0.785 0.010 72);
+  --ink-3: oklch(0.66 0.011 66);
+  --border: oklch(0.315 0.015 48);
 
-  --accent: oklch(0.80 0.17 130);
-  --live: oklch(0.80 0.17 130);
-  --need: oklch(0.82 0.145 86);
-  --need-ground: oklch(0.285 0.050 82);
-  --need-line: oklch(0.50 0.095 82);
-  --need-ink: oklch(0.86 0.12 88);
+  /* Golden-kiwi chartreuse live accent on umber (hue 114°) */
+  --accent: oklch(0.77 0.14 114);
+  --live: oklch(0.77 0.14 114);
+  --need: oklch(0.80 0.135 66);
+  --need-ground: oklch(0.25 0.032 58);
+  --need-line: oklch(0.49 0.085 62);
+  --need-ink: oklch(0.88 0.10 74);
   --sense-gold: var(--need-ink);
 
-  --bg-header: var(--bg);
+  --bg-header: var(--surface);
   --bg-sidebar: var(--bg-rail);
-  --bg-code: oklch(0.175 0.020 58);
-  --sheet: oklch(0.215 0.021 60);
-  --hover-subtle: oklch(0.935 0.016 96 / 0.055);
-  --hover-strong: oklch(0.935 0.016 96 / 0.10);
-  --bar-track: oklch(0.935 0.016 96 / 0.09);
-  --ring-track: oklch(0.935 0.016 96 / 0.14);
-  --scroll-thumb: oklch(0.935 0.016 96 / 0.15);
-  --scroll-thumb-hover: oklch(0.935 0.016 96 / 0.27);
-  --scrim-bg: oklch(0.12 0.016 58 / 0.62);
-  --dock-fade-end: oklch(0.20 0.020 60 / 0);
-  --bubble-bg: oklch(0.29 0.040 120);
-  --bubble-border: oklch(0.80 0.17 130 / 0.22);
+  --bg-code: oklch(0.162 0.013 44);
+  --sheet: oklch(0.206 0.014 46);
+  --hover-subtle: oklch(0.935 0.008 78 / 0.055);
+  --hover-strong: oklch(0.935 0.008 78 / 0.10);
+  --bar-track: oklch(0.935 0.008 78 / 0.10);
+  --ring-track: oklch(0.935 0.008 78 / 0.16);
+  --scroll-thumb: oklch(0.935 0.008 78 / 0.16);
+  --scroll-thumb-hover: oklch(0.935 0.008 78 / 0.28);
+  --scrim-bg: oklch(0.10 0.010 44 / 0.64);
+  --dock-fade-end: oklch(0.185 0.014 46 / 0);
+  --bubble-bg: oklch(0.255 0.016 48);
+  --bubble-border: oklch(0.35 0.016 50);
 
-  --faint: oklch(0.60 0.016 82);
-  --line-2: oklch(0.38 0.024 64);
-  --trail: oklch(0.52 0.024 66);
-  --field-line: oklch(0.54 0.024 66);
+  --faint: oklch(0.62 0.010 64);
+  --line-2: oklch(0.385 0.016 50);
+  --trail: oklch(0.50 0.016 52);
+  --field-line: oklch(0.54 0.016 54);
 
-  --green-bright: oklch(0.86 0.17 128);
-  --green-soft: oklch(0.84 0.14 130);
-  --green-ink: oklch(0.20 0.030 130);
-  --green-dim: oklch(0.80 0.17 130 / 0.14);
-  --green-line: oklch(0.80 0.17 130 / 0.36);
+  --green-bright: oklch(0.83 0.14 114);
+  --green-soft: oklch(0.80 0.12 114);
+  --green-deep: oklch(0.255 0.035 110);
+  --green-ink: oklch(0.17 0.020 110);
+  --green-dim: oklch(0.77 0.14 114 / 0.14);
+  --green-line: oklch(0.77 0.14 114 / 0.34);
 
-  --tan: oklch(0.78 0.060 74);
-  --tan-soft: oklch(0.84 0.060 76);
-  --tan-dim: oklch(0.78 0.060 74 / 0.14);
-  --tan-line: oklch(0.78 0.060 74 / 0.34);
+  --tan: oklch(0.78 0.045 68);
+  --tan-soft: oklch(0.84 0.045 70);
+  --tan-dim: oklch(0.78 0.045 68 / 0.14);
+  --tan-line: oklch(0.78 0.045 68 / 0.30);
 
-  --orange: oklch(0.74 0.15 30);
-  --orange-soft: oklch(0.80 0.13 30);
-  --orange-dim: oklch(0.74 0.15 30 / 0.15);
-  --amber-dim: oklch(0.82 0.145 86 / 0.16);
-  --red: oklch(0.75 0.15 28);
+  --orange: oklch(0.74 0.15 28);
+  --orange-soft: oklch(0.80 0.13 28);
+  --orange-dim: oklch(0.74 0.15 28 / 0.15);
+  --amber-dim: oklch(0.80 0.135 66 / 0.16);
+  --red: oklch(0.74 0.15 26);
 
-  --shadow-1: 0 1px 2px oklch(0.1 0.01 55 / 0.32);
-  --shadow-2: 0 8px 24px oklch(0.1 0.01 55 / 0.42);
-  --shadow-pop: 0 18px 46px oklch(0.1 0.01 55 / 0.58), 0 2px 10px oklch(0.1 0.01 55 / 0.38);
+  --shadow-1: 0 1px 2px oklch(0.08 0.01 44 / 0.34);
+  --shadow-2: 0 8px 24px oklch(0.08 0.01 44 / 0.44);
+  --shadow-pop: 0 18px 44px oklch(0.08 0.01 44 / 0.58), 0 2px 10px oklch(0.08 0.01 44 / 0.38);
 }
 
 /* ---------- Reset -------------------------------------------------------- */
@@ -2922,11 +2941,11 @@ button.chip:hover {
 
 .settings-label {
   margin-bottom: 10px;
-  color: var(--ink-3);
-  font-size: 11px;
+  color: var(--ink);
+  font-family: var(--font-display);
+  font-size: 13px;
   font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  letter-spacing: -0.01em;
 }
 
 .setting-row {

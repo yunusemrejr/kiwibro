@@ -147,7 +147,7 @@ const SEED_MEMORIES = [
   {
     id: "mem_mock_1",
     kind: "preference",
-    content: "Prefers calm, high-contrast studio interfaces with generous spacing.",
+    content: "Uses Ubuntu 24.04 on a ThinkPad with an integrated AMD GPU.",
     pinned: true,
     confidence: 1,
     created_at: isoAgo(12 * 24 * HOUR),
@@ -835,12 +835,31 @@ export class MockBackend {
           : "chat";
     const complexity = value.length > 140 ? "high" : value.length > 48 ? "medium" : "low";
     const budget_tokens = complexity === "high" ? 2048 : complexity === "medium" ? 1408 : 768;
-    const matched = this.memories.slice(0, 3).map((m, idx) => ({
-      id: m.id,
-      kind: m.kind,
-      content: m.content,
-      score: Number((0.93 - idx * 0.06).toFixed(2)),
-    }));
+    const STOP = new Set([
+      "the", "and", "for", "with", "that", "this", "what", "from", "about",
+      "can", "you", "your", "are", "how", "have", "save", "file", "short",
+      "search", "web", "into", "will", "just", "some", "make", "tell",
+    ]);
+    const qTokens = value
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3 && !STOP.has(t));
+    const matched = this.memories
+      .map((m) => {
+        const lower = String(m.content || "").toLowerCase();
+        const hits = qTokens.filter((t) => lower.includes(t)).length;
+        if (!hits) return null;
+        const score = Math.min(0.95, 0.56 + hits * 0.14 + (m.pinned ? 0.06 : 0));
+        return {
+          id: m.id,
+          kind: m.kind,
+          content: m.content,
+          score: Number(score.toFixed(2)),
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3);
     return {
       ok: true,
       intent,
@@ -1352,7 +1371,7 @@ export class MockBackend {
 
     const mind = this._mindState();
     if (mind.usable) {
-      send("brain", { brain: "kiwimind", skill: "chat", hard: false });
+      send("brain", { brain: "kiwimind", skill: senseTrace.intent || "chat", hard: false });
       if (mind.helper && /\bhelper\b/i.test(turn.message)) {
         send("brain", { brain: "helper", name: mind.helper.name, skill: null, hard: true });
       }
@@ -1400,9 +1419,9 @@ Here's what I can do:
 - **Chat** with any GGUF model on this computer
 - **Use tools**: search the web, read and write files, run shell commands
 - **Remember** durable facts between conversations with Hybrid RRF+MMR retrieval
-- **Compact** long chats automatically, so you never hit a context wall
+- **Compact** long chats automatically to stay within the model's context window
 
-A tiny example:
+Example — list Markdown notes in the current folder:
 
 \`\`\`python
 from pathlib import Path

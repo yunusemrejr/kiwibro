@@ -207,29 +207,48 @@ function approvalDetailRows(approval) {
   return rows;
 }
 
+function approvalTargetLabel(approval) {
+  let args = approval.args;
+  if (typeof args === "string") {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      return "";
+    }
+  }
+  if (!args || typeof args !== "object") return "";
+  const raw = args.path ?? args.url ?? args.target ?? args.filename ?? args.cwd;
+  return typeof raw === "string" ? raw : raw != null ? String(raw) : "";
+}
+
 function buildApprovalCard(approval, resolve, trail = null) {
   const tool = approval.tool || "tool";
   // The safety level (when present) grades this specific call, not just the tool.
   const level = riskLevel(approval.level || approval.risk);
   const summary = approval.summary || summarizeArgs(approval.args) || "";
-  const phrase = ASSISTANT_PHRASE[tool] || "use a tool";
+  const target = approvalTargetLabel(approval);
   const reasons = Array.isArray(approval.reasons) ? approval.reasons.filter(Boolean) : [];
+  const allRows = approvalDetailRows(approval);
+  const previewRows = allRows.filter((row) => row.pre);
+  const extraRows = allRows.filter((row) => !row.pre && row.value && row.value !== target);
 
-  const more = el(
-    "button",
-    { class: "approval-more", type: "button", "aria-expanded": "false" },
-    [icon("chevron-right"), el("span", { text: "Details" })],
-  );
-  const detail = el("div", { class: "approval-detail", hidden: true });
-  for (const row of approvalDetailRows(approval)) {
-    if (row.pre) {
-      detail.append(
-        el("div", {}, [
-          el("div", { class: "detail-label", text: row.label }),
-          el("pre", { text: row.value }),
-        ]),
-      );
-    } else {
+  // Deduplicate redundant reasons that merely restate the target path already shown in the header.
+  const usefulReasons = reasons.filter((text) => {
+    if (!target) return true;
+    const lower = String(text).toLowerCase();
+    return !(lower.includes(target.toLowerCase()) && lower.startsWith("writes "));
+  });
+
+  let more = null;
+  let detail = null;
+  if (extraRows.length) {
+    more = el(
+      "button",
+      { class: "approval-more", type: "button", "aria-expanded": "false" },
+      [icon("chevron-right"), el("span", { text: "Details" })],
+    );
+    detail = el("div", { class: "approval-detail", hidden: true });
+    for (const row of extraRows) {
       detail.append(
         el("div", {}, [
           el("div", { class: "detail-label", text: row.label }),
@@ -237,12 +256,16 @@ function buildApprovalCard(approval, resolve, trail = null) {
         ]),
       );
     }
+    more.addEventListener("click", () => {
+      const expanded = more.getAttribute("aria-expanded") === "true";
+      more.setAttribute("aria-expanded", String(!expanded));
+      detail.hidden = expanded;
+    });
   }
-  more.addEventListener("click", () => {
-    const expanded = more.getAttribute("aria-expanded") === "true";
-    more.setAttribute("aria-expanded", String(!expanded));
-    detail.hidden = expanded;
-  });
+
+  const previewNodes = previewRows.map((row) =>
+    el("pre", { class: "approval-preview-code", "aria-label": row.label, text: row.value }),
+  );
 
   const allow = el("button", { class: "btn btn-primary", type: "button", text: "Allow" });
   // Automatic mode: "always" lasts for this chat; Manual mode: it sets the tool to Auto.
@@ -273,16 +296,23 @@ function buildApprovalCard(approval, resolve, trail = null) {
         el("span", { class: "approval-tool-icon" }, [icon(toolIcon(tool))]),
         el("div", { class: "approval-title" }, [
           el("span", { class: "approval-name", text: toolLabel(tool) }),
-          el("span", { class: "approval-sub", text: `Kiwibro wants to ${phrase}` }),
+          target
+            ? el("code", { class: "approval-target", text: target })
+            : summary
+              ? el("span", { class: "approval-sub", text: summary })
+              : null,
         ]),
         riskBadge(level),
       ]),
-      el("div", { class: "approval-summary", text: summary }),
-      reasons.length
+      !previewNodes.length && summary && summary !== target
+        ? el("div", { class: "approval-summary", text: summary })
+        : null,
+      ...previewNodes,
+      usefulReasons.length
         ? el(
             "ul",
             { class: "approval-reasons", "aria-label": "Why Kiwibro is asking" },
-            reasons.map((text) => el("li", { text })),
+            usefulReasons.map((text) => el("li", { text })),
           )
         : null,
       more,
@@ -293,7 +323,9 @@ function buildApprovalCard(approval, resolve, trail = null) {
   );
 
   const setBusy = (busy) => {
-    for (const button of [allow, always, deny, more]) button.disabled = busy;
+    for (const button of [allow, always, deny, more]) {
+      if (button) button.disabled = busy;
+    }
     card.setAttribute("aria-busy", String(busy));
   };
 
@@ -314,6 +346,7 @@ function buildApprovalCard(approval, resolve, trail = null) {
     if (trail) {
       // The answer belongs to the call's own row in the trail: the card steps aside.
       const hadFocus = card.contains(document.activeElement);
+      if (trail.node) trail.node.hidden = false;
       trail.setOutcome(label, approved);
       card.remove();
       if (hadFocus) trail.focus();
@@ -490,7 +523,7 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
     turn.reasoningActive = false;
     turn.reasoning.classList.remove("is-thinking");
     const seconds = Math.max(1, Math.round((performance.now() - turn.reasoningStarted) / 1000));
-    turn.reasoningLabel.textContent = `Thought for ${seconds}s`;
+    turn.reasoningLabel.textContent = `Reasoning · ${seconds}s`;
     turn.reasoningToggle.setAttribute("aria-expanded", String(turn.reasoningExpanded));
     turn.reasoningBody.hidden = !turn.reasoningExpanded;
   }
@@ -583,7 +616,7 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
         "aria-controls": "",
         title: "Show reasoning",
       },
-      [icon("sparkles", "reasoning-icon"), reasoningLabel, icon("chevron-right", "reasoning-chevron")],
+      [reasoningLabel, icon("chevron-right", "reasoning-chevron")],
     );
     const reasoningBody = el("div", { class: "reasoning-body", hidden: true });
     const reasoning = el("div", { class: "reasoning", hidden: true }, [
@@ -1069,6 +1102,7 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
         }
       }
       trail?.setWaiting();
+      if (trail?.node) trail.node.hidden = true;
       const card = buildApprovalCard(data, (decision) => resolveApproval(approvalId, decision), trail);
       turn.flow.append(card.node);
       pendingApprovals.set(approvalId, card);
@@ -1122,7 +1156,16 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
       if (added && !updated && !removed) label = added === 1 ? "Memory saved" : `${added} memories saved`;
       else if (updated && !added) label = updated === 1 ? "Memory updated" : `${updated} memories updated`;
       else if (removed && !added && !updated) label = removed === 1 ? "Memory removed" : `${removed} memories removed`;
-      const chip = el("span", { class: "chip chip-memory" }, [icon("bookmark"), el("span", { text: label })]);
+      const chip = el(
+        "button",
+        {
+          class: "chip chip-memory",
+          type: "button",
+          title: "Open Memory",
+          on: { click: () => document.getElementById("memory-btn")?.click() },
+        },
+        [icon("database"), el("span", { text: label })],
+      );
       appendChip(turn, chip);
     },
     // Who wrote the reply (the stream's brain event, see app.js brainLine). The last one wins.
@@ -1131,12 +1174,10 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
     },
     setSense(trace) {
       if (!trace) return;
-      const turn = ensureTurn();
-      const traceEl = renderSenseTrace(trace);
-      if (!traceEl) return;
-      const existing = turn.flow.querySelector(".sense-trace");
-      if (existing) existing.replaceWith(traceEl);
-      else turn.flow.append(traceEl);
+      ensureTurn();
+      // Route turn Sense telemetry to the single unified Sense strip & Inspector rail
+      // instead of duplicating a second inline Sense banner above the reply text.
+      window.dispatchEvent(new CustomEvent("kiwibro:sense-state", { detail: { reading: trace, streaming: false } }));
     },
     finishDone({ aborted = false, steered = [], acted = "", shownFiles = [] } = {}) {
       if (current && steered.length) appendChip(current, senseChip(steered));

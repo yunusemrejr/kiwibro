@@ -1,7 +1,7 @@
 Fonts in this folder, each licensed under the SIL Open Font License, Version 1.1:
 
-  Newsreader (Newsreader-Variable.woff2, Newsreader-Italic-Variable.woff2)
-    Copyright 2020 The Newsreader Project Authors (http://github.com/productiontype/Newsreader)
+  Host Grotesk (HostGrotesk-Regular.woff2, HostGrotesk-Bold.woff2, HostGrotesk-Italic.woff2, HostGrotesk-BoldItalic.woff2)
+    Copyright 2024 The Host Grotesk Project Authors (https://github.com/elementtype/Host-Grotesk)
   Archivo (Archivo-Variable.woff2)
     Copyright 2020 The Archivo Project Authors (https://github.com/Omnibus-Type/Archivo)
   JetBrains Mono (JetBrainsMono-Regular.woff2, JetBrainsMono-Bold.woff2)

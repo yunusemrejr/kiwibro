@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#fafaf6">
-  <meta name="description" content="Kiwibro — a local AI agent that lives on your machine.">
+  <meta name="theme-color" content="#f6f7f9">
+  <meta name="description" content="Kiwibro — a local AI workbench that runs on this machine.">
   <title>Kiwibro</title>
   <script>
     (function () {
@@ -14,7 +14,7 @@
         if (saved === "dark") {
           document.documentElement.setAttribute("data-theme", "dark");
           var meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute("content", "#1d140d");
+          if (meta) meta.setAttribute("content", "#1d1916");
         }
       } catch (_) {}
     })();
@@ -37,15 +37,16 @@
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true" focusable="false">
     <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
+    <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
     <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
     <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></symbol>
-    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3.5l1.75 4.75L18.5 10l-4.75 1.75L12 16.5l-1.75-4.75L5.5 10l4.75-1.75L12 3.5Z"/><path d="M18.5 15.5l.7 1.9 1.9.7-1.9.7-.7 1.9-.7-1.9-1.9-.7 1.9-.7.7-1.9Z"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h6M14 7h6M4 12h10M18 12h2M4 17h3M11 17h9"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
-    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7.5" y="7.5" width="9" height="9" rx="2"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
@@ -111,152 +112,128 @@
       </div>
       <div class="header-right">
         <button class="palette-trigger" id="palette-trigger" type="button" aria-label="Open command palette" title="Command palette — Ctrl+K">
-          <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-          <span class="palette-trigger-label">Search</span>
+          <svg class="icon" aria-hidden="true"><use href="#i-command"/></svg>
+          <span class="palette-trigger-label">Commands</span>
           <kbd class="palette-kbd" id="palette-shortcut">Ctrl K</kbd>
+        </button>
+        <button class="header-action-btn" id="settings-btn" type="button" aria-label="Settings" title="Settings — Ctrl+,">
+          <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>
+          <span class="header-action-label">Settings</span>
         </button>
         <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="Switch to dark theme" aria-pressed="false" title="Toggle light/dark theme">
           <svg class="icon theme-icon-dark" aria-hidden="true"><use href="#i-moon"/></svg>
           <svg class="icon theme-icon-light" aria-hidden="true"><use href="#i-sun"/></svg>
         </button>
-        <button class="icon-btn" id="memory-btn" type="button" aria-label="Memory" title="Memory">
-          <svg class="icon" aria-hidden="true"><use href="#i-bookmark"/></svg>
-        </button>
-        <button class="icon-btn" id="settings-btn" type="button" aria-label="Settings" title="Settings — Ctrl+,">
-          <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>
-        </button>
       </div>
     </header>
 
-    <div class="workspace">
+    <div class="workspace" id="workspace">
       <aside class="sidebar" id="sidebar" aria-label="Sidebar">
         <div class="sidebar-top">
           <button class="new-chat" id="new-chat" type="button" title="New chat — Ctrl+N">
-            <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
-            <span>New chat</span>
+            <span class="new-chat-main">
+              <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+              <span>New chat</span>
+            </span>
+            <kbd class="new-chat-kbd">Ctrl N</kbd>
           </button>
-          <nav class="places" aria-label="Kiwibro">
-            <button class="place" id="place-notes" type="button" data-tone="tan">
-              <svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>
-              <span class="place-name">Notes</span>
-              <span class="place-count" id="place-notes-count"></span>
-            </button>
-            <button class="place" id="place-memory" type="button" data-tone="tan">
-              <svg class="icon" aria-hidden="true"><use href="#i-bookmark"/></svg>
-              <span class="place-name">Memory</span>
-              <span class="place-count" id="place-memory-count"></span>
-            </button>
-            <button class="place" id="place-models" type="button">
-              <svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg>
-              <span class="place-name">Models</span>
-              <span class="place-count" id="place-models-count"></span>
-            </button>
-            <button class="place" id="place-how" type="button" aria-label="How it works">
-              <svg class="icon" aria-hidden="true"><use href="#i-route"/></svg>
-              <span class="place-name">How</span>
-            </button>
-          </nav>
-          <div class="conv-filter"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="conv-search" placeholder="Filter chats…" aria-label="Filter chats" autocomplete="off" spellcheck="false"></div>
+          <div class="conv-filter">
+            <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+            <input type="search" id="conv-search" placeholder="Filter chats…" aria-label="Filter chats" autocomplete="off" spellcheck="false">
+          </div>
         </div>
+        <div class="sidebar-section-label">Conversations</div>
         <nav class="conv-scroll" aria-label="Conversations">
           <div class="conv-list" id="conv-list"></div>
           <p class="conv-empty" id="conv-empty" hidden>No chats yet.</p>
+        </nav>
+        <nav class="places" aria-label="Workspace">
+          <button class="place" id="memory-btn" type="button" data-tone="tan" aria-label="Memory">
+            <svg class="icon" aria-hidden="true"><use href="#i-database"/></svg>
+            <span class="place-name">Memory</span>
+            <span class="place-count" id="place-memory-count"></span>
+          </button>
+          <button class="place" id="place-notes" type="button" data-tone="tan">
+            <svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>
+            <span class="place-name">Notes</span>
+            <span class="place-count" id="place-notes-count"></span>
+          </button>
+          <button class="place" id="place-models" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg>
+            <span class="place-name">Models</span>
+            <span class="place-count" id="place-models-count"></span>
+          </button>
+          <button class="place place-secondary" id="place-how" type="button" aria-label="How it works">
+            <svg class="icon" aria-hidden="true"><use href="#i-route"/></svg>
+            <span class="place-name">How it works</span>
+            <svg class="icon place-arrow" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+          </button>
         </nav>
       </aside>
       <div class="scrim" id="scrim" hidden></div>
 
       <main class="main" id="main">
         <div class="transcript" id="transcript" role="log" aria-label="Conversation">
-          <div class="chat" id="chat">
-            <section class="empty" id="empty-state" aria-labelledby="empty-title">
-              <div class="hero-bird" aria-hidden="true">
-                <svg class="hero-slice" viewBox="0 0 200 200">
-                  <circle class="hero-slice-flesh" cx="100" cy="100" r="96"/>
-                  <g class="hero-slice-seeds">
-                    <ellipse cx="100" cy="30" rx="3" ry="6"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(30 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(60 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(90 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(120 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(150 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(180 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(210 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(240 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(270 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(300 100 100)"/>
-                    <ellipse cx="100" cy="30" rx="3" ry="6" transform="rotate(330 100 100)"/>
-                  </g>
-                </svg>
-                <svg class="hero-kiwi" viewBox="5 8 60 56">
-                  <defs>
-                    <linearGradient id="hkSkin" x1="16" y1="14" x2="40" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#C9A268"/><stop offset="1" stop-color="#8F6B3C"/></linearGradient>
-                    <radialGradient id="hkFlesh" cx="27.5" cy="39" r="13.5" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#D6EE8E"/><stop offset=".45" stop-color="#A9D95A"/><stop offset="1" stop-color="#7DB83A"/></radialGradient>
-                    <linearGradient id="hkBeak" x1="50" y1="17" x2="63" y2="28" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#F7EBCF"/><stop offset="1" stop-color="#D8BC8A"/></linearGradient>
-                  </defs>
-                  <g stroke="#E0C08C" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" fill="none">
-                    <path d="M22.5 55v5.2M22.5 60.2l-3.6 1.5M22.5 60.2l3.2 1.6"/>
-                    <path d="M33 55v5.2M33 60.2l-3.4 1.5M33 60.2l3.4 1.6"/>
-                  </g>
-                  <g class="hero-kiwi-body">
-                    <path d="M8.5 40C8.5 26.5 18.5 17.2 31 17.2c3 0 5-1.6 7-3.4 4.3-3.8 11.6-2.9 14.3 2.2 2.2 4.2.7 9-3.3 11.2-1.8 1-2.3 3.3-2.3 6.3.2 1.8.5 3.7.5 5.8C47.2 50 39.2 57.5 28 57.5 17 57.5 8.5 50.5 8.5 40Z" fill="url(#hkSkin)"/>
-                    <path d="M12.6 31.5c2.6-6 8.2-10.3 15.2-11.3" stroke="#F3DCA8" stroke-width="1.8" stroke-linecap="round" opacity=".42" fill="none"/>
-                    <circle cx="27.5" cy="39" r="13.5" fill="url(#hkFlesh)"/>
-                    <circle cx="27.5" cy="39" r="13.5" fill="none" stroke="#5F9628" stroke-width="1.2" opacity=".7"/>
-                    <g stroke="#E4F4A8" stroke-width=".9" stroke-linecap="round" opacity=".55">
-                      <path d="M27.5 31.2v-3.4M33 33.5l2.4-2.4M35.3 39h3.4M33 44.5l2.4 2.4M27.5 46.8v3.4M22 44.5l-2.4 2.4M19.7 39h-3.4M22 33.5l-2.4-2.4"/>
-                    </g>
-                    <ellipse cx="27.5" cy="39" rx="4.3" ry="4.7" fill="#F6F3CE"/>
-                    <g fill="#1B1D12">
-                      <ellipse cx="27.5" cy="31.6" rx=".95" ry="1.55"/>
-                      <ellipse cx="27.5" cy="46.4" rx=".95" ry="1.55"/>
-                      <ellipse cx="20.1" cy="39" rx="1.55" ry=".95"/>
-                      <ellipse cx="34.9" cy="39" rx="1.55" ry=".95"/>
-                      <ellipse cx="22.27" cy="33.77" rx=".95" ry="1.55" transform="rotate(-45 22.27 33.77)"/>
-                      <ellipse cx="32.73" cy="33.77" rx=".95" ry="1.55" transform="rotate(45 32.73 33.77)"/>
-                      <ellipse cx="22.27" cy="44.23" rx=".95" ry="1.55" transform="rotate(45 22.27 44.23)"/>
-                      <ellipse cx="32.73" cy="44.23" rx=".95" ry="1.55" transform="rotate(-45 32.73 44.23)"/>
-                    </g>
-                    <path d="M51.6 16.9c4.9 2.3 9.3 6.9 11.8 12.9-4.9-2-9.6-4.9-13.3-8.4-.3-1.7.3-3.4 1.5-4.5Z" fill="url(#hkBeak)"/>
-                    <g class="hero-kiwi-eye">
-                      <circle cx="45.7" cy="18.6" r="2.25" fill="#1B1D12"/>
-                      <circle cx="46.4" cy="17.8" r=".75" fill="#FBF8EC"/>
-                    </g>
-                  </g>
-                </svg>
+          <div class="ledger-shell" id="ledger-shell">
+            <aside class="marginalia" id="workbench-inspector" aria-label="Kiwi Sense live telemetry" hidden>
+              <div class="marg-top">
+                <span class="marg-label">Kiwi Sense</span>
+                <span class="marg-status" id="ins-sense-engine"></span>
               </div>
-              <h1 class="empty-title" id="empty-title">Kiwibro</h1>
-              <p class="empty-sub">A local AI that keeps its beak out of the cloud.</p>
-              <div class="hero-readiness" id="hero-readiness">
-                <svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>
-                <span>Kiwi Sense active · Hybrid RRF+MMR · Local only</span>
+              <div class="marg-route-row">
+                <span class="marg-route" id="ins-sense-route"></span>
               </div>
-              <button class="hero-setup" id="hero-setup" type="button" hidden>
-                <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
-                <span id="hero-setup-text"></span>
-              </button>
-              <div class="starters" role="group" aria-label="Things to try">
-                <button class="starter" type="button" data-prompt="What's in the news today? Search the web.">
-                  <svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg>
-                  <span class="starter-name">Look it up</span>
-                  <span class="starter-ask">What's in the news today?</span>
-                </button>
-                <button class="starter" type="button" data-prompt="How much free disk space do I have?">
-                  <svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>
-                  <span class="starter-name">Use this computer</span>
-                  <span class="starter-ask">How much free disk space do I have?</span>
-                </button>
-                <button class="starter" type="button" data-prompt="Write a Python script that renames photos by the date they were taken.">
-                  <svg class="icon" aria-hidden="true"><use href="#i-file-plus"/></svg>
-                  <span class="starter-name">Write code</span>
-                  <span class="starter-ask">A script that renames photos by date</span>
-                </button>
-                <button class="starter" type="button" data-tone="tan" data-prompt="What do you remember about me?">
-                  <svg class="icon" aria-hidden="true"><use href="#i-bookmark"/></svg>
-                  <span class="starter-name">Remember</span>
-                  <span class="starter-ask">What do you remember about me?</span>
-                </button>
+              <div class="marg-conf-block" id="ins-conf-block" hidden>
+                <div class="marg-conf-head">
+                  <span>Route confidence</span>
+                  <span class="marg-pct" id="ins-sense-pct"></span>
+                </div>
+                <div class="marg-bar" id="ins-sense-bar" aria-hidden="true"><span class="marg-bar-fill" id="ins-sense-bar-fill"></span></div>
               </div>
-            </section>
+              <div class="marg-detail" id="ins-sense-meta"></div>
+
+              <div class="marg-grounding" id="ins-matches-sec" hidden>
+                <div class="marg-sec-head">
+                  <span>Grounded in this turn</span>
+                </div>
+                <div class="ins-matches" id="ins-sense-matches"></div>
+              </div>
+
+              <div class="marg-runtime" id="marg-runtime">
+                <span id="ins-hw-backend"></span>
+                <span id="ins-ram-fit"></span>
+              </div>
+            </aside>
+
+            <div class="chat" id="chat">
+              <section class="empty" id="empty-state" aria-labelledby="empty-title">
+                <div class="desk-lead">
+                  <h1 class="desk-heading" id="empty-title">Kiwibro</h1>
+                  <p class="desk-runtime-inline" id="hero-machine-status">Ready on this machine</p>
+                </div>
+                <button class="hero-setup" id="hero-setup" type="button" hidden>
+                  <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
+                  <span id="hero-setup-text"></span>
+                </button>
+
+                <div class="desk-columns" id="desk-columns">
+                  <div class="desk-col">
+                    <div class="desk-col-head">
+                      <h2 class="desk-col-title">Recent notes</h2>
+                      <button class="desk-btn" id="desk-open-notes" type="button">Open notes</button>
+                    </div>
+                    <ul class="desk-list" id="desk-notes-list"></ul>
+                  </div>
+                  <div class="desk-col">
+                    <div class="desk-col-head">
+                      <h2 class="desk-col-title">Remembered locally</h2>
+                      <button class="desk-btn" id="desk-open-memory" type="button">Manage</button>
+                    </div>
+                    <ul class="desk-list" id="desk-memory-list"></ul>
+                  </div>
+                </div>
+              </section>
+            </div>
           </div>
         </div>
 
@@ -266,6 +243,8 @@
 
         <div class="dock" id="dock">
           <div class="dock-inner">
+            <div class="dock-spacer" aria-hidden="true"></div>
+            <div class="dock-composer-col">
             <div class="dock-hint" id="dock-hint" hidden>
               <span class="status-dot" data-tone="warn" aria-hidden="true"></span>
               <span class="dock-hint-text" id="dock-hint-text"></span>
@@ -300,7 +279,7 @@
                   </button>
                 </div>
                 <div class="composer-right">
-                  <button class="context-ring" id="context-ring" type="button" title="Context usage" aria-label="Context usage"><span id="context-text">Context</span></button>
+                  <button class="context-ring" id="context-ring" type="button" title="Context usage" aria-label="Context usage"><span id="context-text"></span></button>
                   <button class="send-btn" id="send-btn" type="submit" aria-label="Send message" title="Send" disabled>
                     <svg class="icon" aria-hidden="true"><use href="#i-send"/></svg>
                   </button>
@@ -312,11 +291,12 @@
               <div class="sense-strip" id="sense-live-strip" data-state="ready">
                 <span class="sense-strip-brand">Sense</span>
                 <span class="sense-strip-summary" id="sense-strip-summary">Ready</span>
-                <button class="sense-strip-toggle" id="sense-strip-toggle" type="button" aria-expanded="false" aria-controls="sense-strip-detail">Details</button>
+                <button class="sense-strip-toggle" id="sense-strip-toggle" type="button" aria-expanded="false" aria-controls="sense-strip-detail">Inspect</button>
                 <div class="sense-strip-detail" id="sense-strip-detail" hidden></div>
               </div>
             </form>
             <div class="workdir" id="workdir" hidden></div>
+            </div>
           </div>
         </div>
       </main>
@@ -463,5 +443,6 @@
   <script type="module" src="/static/js/app.js"></script>
   <script type="module" src="/static/js/palette.js"></script>
   <script type="module" src="/static/js/sense_panel.js"></script>
+  <script type="module" src="/static/js/workbench.js"></script>
 </body>
 </html>

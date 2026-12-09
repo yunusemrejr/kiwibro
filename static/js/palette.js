@@ -6,8 +6,8 @@
 import { $, el, icon, clear, announce } from "./ui.js";
 
 const THEME_KEY = "kiwibro-theme";
-const LIGHT_META = "#fafaf6";
-const DARK_META = "#1d140d";
+const LIGHT_META = "#f6f7f9";
+const DARK_META = "#1d1916";
 
 const IS_MAC = typeof navigator !== "undefined" && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
 
@@ -151,8 +151,8 @@ function buildCommands() {
       id: "act-theme",
       group: "Actions",
       title: theme === "dark" ? "Switch to Light theme" : "Switch to Dark theme",
-      subtitle: theme === "dark" ? "Sunlit Botanical Paper" : "Warm Kauri-Bark Obsidian",
-      keywords: "theme dark light mode appearance paper obsidian",
+      subtitle: theme === "dark" ? "Mineral Daylight" : "Anodized Umber",
+      keywords: "theme dark light mode appearance mineral daylight umber",
       icon: theme === "dark" ? "sun" : "moon",
       run: () => toggleTheme(),
     },
@@ -186,11 +186,18 @@ function buildCommands() {
     {
       id: "act-sense",
       group: "Actions",
-      title: senseExpanded ? "Collapse Kiwi Sense inspector" : "Inspect Kiwi Sense signals",
-      subtitle: "Live intent, language, budget, and memory matches",
-      keywords: "kiwi sense ml trace inspector rrf mmr",
+      title: "Toggle Kiwi Sense panel",
+      subtitle: "Show or hide live routing, confidence, and memory grounding",
+      shortcut: IS_MAC ? "⌘I" : "Ctrl I",
+      keywords: "kiwi sense ml trace inspector machine runtime",
       icon: "activity",
-      run: () => clickById("sense-strip-toggle"),
+      run: () => {
+        if (window.innerWidth >= 1080) {
+          window.dispatchEvent(new CustomEvent("kiwibro:marginalia-toggle"));
+        } else {
+          clickById("sense-strip-toggle");
+        }
+      },
     },
   ];
 
@@ -211,7 +218,7 @@ function buildCommands() {
       subtitle: "Inspect and manage saved memories",
       keywords: "memory facts preferences recall",
       icon: "bookmark",
-      run: () => clickById("place-memory"),
+      run: () => clickById("memory-btn"),
     },
     {
       id: "nav-models",

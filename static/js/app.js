@@ -367,7 +367,7 @@ function renderHeaderModel() {
     }
   }
 
-  const narrow = window.innerWidth <= 560;
+  const narrow = window.innerWidth <= 320;
   if (helper && !narrow) {
     els.modelPillName.replaceChildren(
       el("span", {
@@ -2141,7 +2141,7 @@ function initChrome() {
     }
   });
   els.memoryBtn.addEventListener("click", () => memorySheet?.open());
-  els.sidebarMemory.addEventListener("click", () => openPlace(memorySheet));
+  els.sidebarMemory?.addEventListener("click", () => openPlace(memorySheet));
   els.settingsBtn.addEventListener("click", () => settingsSheet?.open());
   els.placeNotes.addEventListener("click", () => openPlace(notesView));
   els.placeModels.addEventListener("click", () => openPlace(modelsView));

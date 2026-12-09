@@ -147,13 +147,13 @@ export function analyzeDraft(text, memories = cachedMemories) {
       score: idx === 0 ? confidence : Math.max(0.08, Math.min(0.72, (s.raw / (totalHits + 1)) * 0.85)),
       top: idx === 0,
     }));
-  } else {
+  } else if (trimmed) {
     signalRows = [
       { label: "chat", score: 0.84, top: true },
-      { label: "workspace", score: 0.22, top: false },
-      { label: "web research", score: 0.18, top: false },
-      { label: "memory", score: 0.14, top: false },
+      { label: "workspace", score: 0.18, top: false },
     ];
+  } else {
+    signalRows = [];
   }
 
   // Complexity & adaptive token budget
@@ -267,23 +267,29 @@ export function updateLiveStrip(reading, { streaming = false, statusText = "" } 
     stripEl.dataset.state = "streaming";
     summaryEl.textContent =
       statusText ||
-      `${reading.intent} · ${reading.memories?.length || 0} memories grounded · budget ${formatBudget(reading.budget_tokens)}`;
+      `${reading.intent} · ${reading.memories?.length || 0} mem · budget ${formatBudget(reading.budget_tokens)}`;
     if (progressEl) progressEl.style.width = "";
   } else if (!reading || reading.empty) {
     stripEl.dataset.state = "ready";
-    summaryEl.textContent = "Ready · Hybrid RRF+MMR · Adaptive budget";
+    summaryEl.textContent = "Ready · adaptive budget";
     if (progressEl) progressEl.style.width = "0%";
   } else {
     stripEl.dataset.state = "active";
     const memCount = reading.memories?.length || 0;
-    const memLabel = memCount === 1 ? "1 memory" : `${memCount} memories`;
-    summaryEl.textContent = `${reading.intent} · ${reading.language} · ${memLabel} · adaptive budget ${formatBudget(reading.budget_tokens)}`;
+    const lang = String(reading.language || "en").toLowerCase();
+    summaryEl.textContent = `${reading.intent} · ${lang} · ${memCount} mem · budget ${formatBudget(reading.budget_tokens)}`;
     if (progressEl) progressEl.style.width = `${Math.round((reading.confidence || 0.75) * 100)}%`;
   }
 
   if (detailEl && !detailEl.hidden && reading) {
     renderDetail(reading);
   }
+
+  window.dispatchEvent(
+    new CustomEvent("kiwibro:sense-state", {
+      detail: { reading, streaming, statusText },
+    }),
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -423,6 +429,10 @@ function init() {
 
   if (toggleBtn && detailEl) {
     toggleBtn.addEventListener("click", () => {
+      if (window.innerWidth >= 1220 && $("#workbench-inspector")) {
+        window.dispatchEvent(new CustomEvent("kiwibro:inspector-toggle"));
+        return;
+      }
       const open = toggleBtn.getAttribute("aria-expanded") === "true";
       toggleBtn.setAttribute("aria-expanded", String(!open));
       detailEl.hidden = open;
@@ -511,6 +521,9 @@ function init() {
     analyzeDraft,
     updateLiveStrip,
     renderSenseTrace,
+    getReading() {
+      return currentReading;
+    },
     setStreaming(active, reading, statusText = "") {
       isStreaming = Boolean(active);
       updateLiveStrip(reading || currentReading || analyzeDraft(""), { streaming: isStreaming, statusText });
