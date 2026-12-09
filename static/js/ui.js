@@ -231,15 +231,19 @@ export function openPopover({
   const popover = el("div", attrs);
   popover.append(content);
   layer.append(popover);
-  const isNarrow = window.innerWidth <= 560;
-  layer.style.pointerEvents = isNarrow ? "auto" : "none";
-  layer.style.background = isNarrow ? "rgba(20, 22, 18, 0.48)" : "";
+  layer.style.pointerEvents = "none";
+  layer.style.background = "";
 
   const position = () => {
     popover.style.maxHeight = "";
     popover.style.overflowY = "";
+    popover.style.width = "";
+    const isNarrow = window.innerWidth <= 560;
     const anchorRect = anchor.getBoundingClientRect();
-    const margin = 8;
+    const margin = isNarrow ? 12 : 8;
+    if (isNarrow) {
+      popover.style.width = `${Math.max(240, window.innerWidth - margin * 2)}px`;
+    }
     const spaceBelow = Math.max(0, window.innerHeight - anchorRect.bottom - gap - margin);
     const spaceAbove = Math.max(0, anchorRect.top - gap - margin);
     const natural = popover.getBoundingClientRect();
@@ -261,7 +265,8 @@ export function openPopover({
     }
     const rect = popover.getBoundingClientRect();
     let left;
-    if (align === "start") left = anchorRect.left;
+    if (isNarrow) left = (window.innerWidth - rect.width) / 2;
+    else if (align === "start") left = anchorRect.left;
     else if (align === "end") left = anchorRect.right - rect.width;
     else left = anchorRect.left + anchorRect.width / 2 - rect.width / 2;
     left = clamp(left, margin, Math.max(margin, window.innerWidth - rect.width - margin));

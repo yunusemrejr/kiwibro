@@ -367,7 +367,8 @@ function renderHeaderModel() {
     }
   }
 
-  if (helper) {
+  const narrow = window.innerWidth <= 560;
+  if (helper && !narrow) {
     els.modelPillName.replaceChildren(
       el("span", {
         class: "model-pill-main",
@@ -376,14 +377,22 @@ function renderHeaderModel() {
       }),
       el("span", {
         class: "model-pill-helper",
-        style: "color:var(--ink-2);flex:0 0 auto;",
+        style: "color:var(--ink-2);flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;min-width:0;",
         text: leads ? "· leads" : `+ ${helperPart}`,
+      }),
+    );
+  } else if (helper) {
+    els.modelPillName.replaceChildren(
+      el("span", {
+        class: "model-pill-main",
+        style: "flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;min-width:0;white-space:nowrap;",
+        text: helperPart,
       }),
     );
   } else {
     els.modelPillName.textContent = name;
   }
-  els.modelPillName.classList.toggle("is-split", Boolean(helper));
+  els.modelPillName.classList.toggle("is-split", Boolean(helper && !narrow));
   els.modelDot.dataset.tone = tone;
   els.modelPill.title = title;
   els.offlineNote.hidden = state.unreachable || state.online !== false;
@@ -409,11 +418,11 @@ function modelLabel(id) {
   return String(id || "").split("/").pop() || String(id || "");
 }
 
-/* One plain line per model: size, and "ready now" when already loaded in memory. */
+/* One plain line per model: size and local state ("ready" vs "installed"). */
 function modelPlainLine(model) {
   const parts = [];
   if (model.size_bytes) parts.push(`${(model.size_bytes / 1e9).toFixed(1)} GB`);
-  if (model.state === "loaded") parts.push("ready now");
+  parts.push(model.state === "loaded" ? "ready" : "installed");
   return parts.join(" · ");
 }
 
@@ -450,7 +459,7 @@ function buildModelMenu(menu) {
           el("span", { class: "menu-item-name", text: "No helper" }),
           el("span", { class: "menu-item-meta", text: "Kiwi Mind answers everything" }),
         ]),
-        icon("check", "menu-item-check"),
+        el("span", { style: noneSelected ? "color:var(--ink);" : "" }, [icon("check", "menu-item-check")]),
       ],
     );
     none.addEventListener("click", async () => {
@@ -499,7 +508,7 @@ function buildModelMenu(menu) {
             el("span", { class: "menu-item-name", text: modelLabel(model.id) }),
             el("span", { class: "menu-item-meta", text: modelPlainLine(model) }),
           ]),
-          icon("check", "menu-item-check"),
+          el("span", { style: selected ? "color:var(--ink);" : "" }, [icon("check", "menu-item-check")]),
         ],
       );
       row.addEventListener("click", async () => {
@@ -536,11 +545,7 @@ function buildModelMenu(menu) {
           el("span", { class: "menu-item-name", text: "Helper leads" }),
           el("span", {
             class: "menu-item-meta",
-            text: !hasHelper
-              ? "Pick a helper model first"
-              : leading
-                ? "Writes every turn; Kiwi Mind backs up"
-                : "Kiwi Mind leads; helper backs up",
+            text: !hasHelper ? "Pick a helper first" : leading ? "Writes every turn" : "Backup only",
           }),
         ]),
         leadSwitch,
@@ -2156,6 +2161,7 @@ function initChrome() {
   mobileQuery.addEventListener("change", applyViewport);
   window.addEventListener("resize", () => {
     if (state.drawerOpen && !isMobile()) closeDrawer();
+    renderHeaderModel();
   });
   window.addEventListener("focus", maybeCheckHealth);
   window.addEventListener("online", refreshOnlineNote);
