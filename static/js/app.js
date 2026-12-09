@@ -369,7 +369,11 @@ function renderHeaderModel() {
 
   if (helper) {
     els.modelPillName.replaceChildren(
-      el("span", { class: "model-pill-main", text: leads ? helperPart : name }),
+      el("span", {
+        class: "model-pill-main",
+        style: "overflow:hidden;text-overflow:ellipsis;min-width:0;",
+        text: leads ? helperPart : name,
+      }),
       el("span", { class: "model-pill-helper", text: leads ? "leads" : `+ ${helperPart}` }),
     );
   } else {
@@ -429,14 +433,6 @@ function buildModelMenu(menu) {
   }
 
   if (usable) {
-    menu.append(el("div", { class: "menu-label", text: "Helper model" }));
-    const leading = Boolean(choice && choice !== "none" && state.settings?.helper_leads);
-    menu.append(el("div", {
-      class: "menu-note",
-      text: leading
-        ? `${modelLabel(choice)} leads the chat. Kiwi Mind steps in if it cannot answer.`
-        : "Kiwi Mind runs the chat. A helper writes the heavy answers.",
-    }));
     const noneSelected = !choice || choice === "none";
     const none = el(
       "button",
@@ -448,6 +444,7 @@ function buildModelMenu(menu) {
         "data-model-id": "none",
       },
       [
+        el("span", { style: "width:7px;height:7px;flex:none;", "aria-hidden": "true" }),
         el("span", { class: "menu-item-body" }, [
           el("span", { class: "menu-item-name", text: "No helper" }),
           el("span", { class: "menu-item-meta", text: "Kiwi Mind answers everything" }),
@@ -461,8 +458,6 @@ function buildModelMenu(menu) {
       if (ok) focusComposerSoon();
     });
     menu.append(none, el("div", { class: "menu-sep" }));
-  } else {
-    menu.append(el("div", { class: "menu-label", text: "Model" }));
   }
 
   if (!state.engineOk) {
@@ -505,8 +500,7 @@ function buildModelMenu(menu) {
           }),
           el("span", { class: "menu-item-body" }, [
             el("span", { class: "menu-item-name", text: modelLabel(model.id) }),
-            el("span", { class: "menu-item-meta", text: selected && usable && state.settings?.helper_leads
-              ? `Leads the chat · ${modelPlainLine(model)}` : modelPlainLine(model) }),
+            el("span", { class: "menu-item-meta", text: modelPlainLine(model) }),
           ]),
           icon("check", "menu-item-check"),
         ],
@@ -521,8 +515,9 @@ function buildModelMenu(menu) {
     menu.append(el("div", { class: "menu-sep" }));
   }
 
-  if (usable && choice && choice !== "none") {
-    const leading = Boolean(state.settings?.helper_leads);
+  if (usable) {
+    const hasHelper = Boolean(choice && choice !== "none");
+    const leading = hasHelper && Boolean(state.settings?.helper_leads);
     const leadSwitch = el("span", {
       class: "switch",
       "aria-hidden": "true",
@@ -537,19 +532,26 @@ function buildModelMenu(menu) {
         role: "menuitemcheckbox",
         "aria-checked": String(leading),
         "data-menu-key": "helper-leads",
+        disabled: !hasHelper,
       },
       [
+        el("span", { style: "width:7px;height:7px;flex:none;", "aria-hidden": "true" }),
         el("span", { class: "menu-item-body" }, [
-          el("span", { class: "menu-item-name", text: "Helper leads the chat" }),
+          el("span", { class: "menu-item-name", text: "Helper leads" }),
           el("span", {
             class: "menu-item-meta",
-            text: leading ? "Helper writes every turn" : "Kiwi Mind leads; helper backs it up",
+            text: !hasHelper
+              ? "Pick a helper model first"
+              : leading
+                ? "Helper writes every turn; Kiwi Mind steps in on errors"
+                : "Off — Kiwi Mind answers; helper takes heavy turns",
           }),
         ]),
         leadSwitch,
       ],
     );
     leadRow.addEventListener("click", async () => {
+      if (!hasHelper) return;
       const next = !Boolean(state.settings?.helper_leads);
       leadRow.disabled = true;
       try {

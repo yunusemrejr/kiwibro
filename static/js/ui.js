@@ -231,7 +231,9 @@ export function openPopover({
   const popover = el("div", attrs);
   popover.append(content);
   layer.append(popover);
-  layer.style.pointerEvents = "none";
+  const isNarrow = window.innerWidth <= 560;
+  layer.style.pointerEvents = isNarrow ? "auto" : "none";
+  layer.style.background = isNarrow ? "rgba(24, 24, 20, 0.28)" : "";
 
   const position = () => {
     popover.style.maxHeight = "";
@@ -337,6 +339,8 @@ export function openPopover({
     position,
     cleanup(restoreFocus) {
       popover.remove();
+      layer.style.pointerEvents = "none";
+      layer.style.background = "";
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("resize", onViewportChange);
