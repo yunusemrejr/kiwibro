@@ -233,7 +233,7 @@ export function openPopover({
   layer.append(popover);
   const isNarrow = window.innerWidth <= 560;
   layer.style.pointerEvents = isNarrow ? "auto" : "none";
-  layer.style.background = isNarrow ? "rgba(24, 24, 20, 0.28)" : "";
+  layer.style.background = isNarrow ? "rgba(20, 22, 18, 0.48)" : "";
 
   const position = () => {
     popover.style.maxHeight = "";
