@@ -541,10 +541,17 @@ match meaning when no word matches (memory and message recall, search ranking, n
   `scripts/sense/` (`build_blob.py` from a model2vec model, `train.py` for the probe). On the
   server, `KIWIBRO_SENSE_ENGINE` (`auto`, `wasm` or `python`) picks the WebAssembly core when the
   `wasmtime` package is installed and otherwise `pyengine.py`, a Python twin that gives the same
-  results. The browser always runs the WebAssembly file (`static/js/sense.js`).
+  results. `pyengine.py` calls the native core rather than the twin's loops when it is loaded.
+  The browser always runs the WebAssembly file (`static/js/sense.js`).
 - **Meaning matches.** `memory` (`MEANING_MATCH` 0.41) and `context` recall (§6) use Sense to
   find the one memory or earlier message that answers the question in other words. Search ranking
   adds Sense closeness to the word overlap (§7).
+- **Native core (optional).** The dependency-free Rust crate in `native/` accelerates the Python
+  Sense engine's helper forward pass, embedding sums and hashed-feature sums. `kiwibro/native.py`
+  searches `KIWIBRO_NATIVE_LIB`, then the package directory, then `native/target/release/`;
+  missing or unloadable libraries fall back to Python, and `KIWIBRO_NATIVE=0` disables the core.
+  `scripts/install.sh` builds it offline when cargo is installed. The Python twin remains the
+  reference; CI tests both modes.
 
 ### Helpers (`sense/helpers.py`, `readings.py`)
 

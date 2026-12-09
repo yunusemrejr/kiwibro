@@ -4,6 +4,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APPS_DIR="$HOME/.local/share/applications"
+
+# The optional native kernels (Sense heads and embeddings) are a small Rust crate. Build it
+# so this release takes the fast path; the Python twin remains the reference when cargo or
+# the crate is absent, and KIWIBRO_NATIVE=0 disables the library at runtime.
+if [[ -f "$ROOT/native/Cargo.toml" ]]; then
+  if command -v cargo >/dev/null 2>&1; then
+    if cargo build --release --offline --quiet --manifest-path "$ROOT/native/Cargo.toml"; then
+      echo "Native core built in $ROOT/native/target/release"
+    else
+      echo "Kiwibro: the native core did not build; the Python core will be used." >&2
+    fi
+  fi
+fi
 ICON_ROOT="$HOME/.local/share/icons/hicolor"
 
 mkdir -p "$APPS_DIR"

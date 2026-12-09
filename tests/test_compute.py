@@ -327,3 +327,22 @@ def test_the_sums_a_message_asks_for_are_worked_out(message, expected):
 )
 def test_a_reply_gives_a_result_to_the_precision_it_writes(reply, result, given):
     assert compute.gives(reply, result) is given
+
+
+def test_profile_number_path_matches_exact_parse_at_the_range_bound():
+    """The profile reads cells with float(); a value that rounds onto ±1e300 is settled exactly, as before."""
+    from fractions import Fraction
+    import random
+
+    cells = ["1e300", "-1e300", "1.0000000000000001e300", "1e301", "9.999999999999999e299", "-0", ".5", "1.",
+             "+7", "1e999", "1e-400", "00012", "1,234", "1/2", "nan", " 3 "]
+    profile = compute._ColumnProfile(random.Random(0))
+    expected = []
+    for cell in cells:
+        profile.add(cell)
+        number = compute._number(cell.strip())
+        if number is not None and -1e300 < number < 1e300:
+            expected.append(float(number))
+    assert profile.numeric == len(expected)
+    assert (profile.low, profile.high) == (min(expected), max(expected))
+    assert Fraction("1e300") < 1e300  # the edge the exact fallback exists for

@@ -6,6 +6,7 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+native/target/
 
 # Kiwibro local data (never commit user data)
 data/

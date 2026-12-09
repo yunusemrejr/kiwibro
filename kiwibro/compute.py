@@ -1078,9 +1078,11 @@ class _ColumnProfile:
             self._counts[value] = self._counts.get(value, 0) + 1
         else:
             self._capped = True
-        number = _number(text)
-        if number is not None and -1e300 < number < 1e300:
-            self._add_number(float(number), bool(_INTEGER_TEXT.fullmatch(text)))
+        # float() of decimal text is correctly rounded, so it equals float(Fraction(text)); the exact
+        # Fraction is only needed to settle the range check when the rounded value lands on the bound.
+        x = float(text) if _DECIMAL.fullmatch(text) else None
+        if x is not None and (-1e300 < x < 1e300 or (abs(x) == 1e300 and -1e300 < Fraction(text) < 1e300)):
+            self._add_number(x, bool(_INTEGER_TEXT.fullmatch(text)))
         elif _date_parts(text) is not None:
             self.dates += 1
 

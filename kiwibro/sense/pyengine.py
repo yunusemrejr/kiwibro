@@ -6,9 +6,11 @@ operations as the C code, so both give exactly the same numbers (tests compare t
 
 from __future__ import annotations
 
+import ctypes
 import math
 import struct
 
+from .. import native
 from . import blob as blobfile
 from .blob import FNV_PRIME, FNV_SEED, MASK, fnv
 
@@ -136,10 +138,21 @@ class Head:
         self.b2 = struct.unpack_from(f"<{classes}f", data, at)
         self.w1 = [w1[j * inputs:(j + 1) * inputs] for j in range(hidden)]
         self.w2 = [w2[c * hidden:(c + 1) * hidden] for c in range(classes)]
+        if native.lib is not None:
+            self._native_weights = tuple((ctypes.c_double * len(values))(*values)
+                                         for values in (w1, self.b1, w2, self.b2))
+            if len(self.table) == self.buckets * self.dim:
+                self._native_table = (ctypes.c_int8 * len(self.table)).from_buffer_copy(self.table)
 
     def mean(self, features: list[int]) -> list[float]:
         dim, table, buckets = self.dim, self.table, self.buckets
         sums = [0] * dim
+        if (native.lib is not None and hasattr(self, "_native_table") and features and buckets
+                and len(features) <= 1_000_000 and all(0 <= h <= 0xFFFFFFFF for h in features)):
+            ids = (ctypes.c_uint32 * len(features))(*features)
+            result = (ctypes.c_int64 * dim)()
+            native.lib.kb_feature_sums(ids, len(features), self._native_table, buckets, dim, result)
+            return [value * self.scale / len(features) for value in result]
         for h in features:
             at = (h % buckets) * dim
             row = table[at:at + dim]
@@ -149,6 +162,12 @@ class Head:
         return [sums[d] * self.scale / count if count else 0.0 for d in range(dim)]
 
     def forward(self, inputs: list[float]) -> list[float]:
+        if native.lib is not None and hasattr(self, "_native_weights") and len(inputs) == self.inputs:
+            values = (ctypes.c_double * len(inputs))(*inputs)
+            result = (ctypes.c_double * self.classes)()
+            w1, b1, w2, b2 = self._native_weights
+            native.lib.kb_forward(values, len(inputs), w1, b1, self.hidden, w2, b2, self.classes, result)
+            return list(result)
         mid = []
         for j, weights in enumerate(self.w1):
             total = self.b1[j]
@@ -179,6 +198,9 @@ class PyEngine:
         self.dims = dims
         self._scale = struct.unpack_from(f"<{count}H", embd, 8)
         self._rows = embd[8 + 2 * count:8 + 2 * count + count * dims].cast("b")
+        if native.lib is not None and len(self._rows) == count * dims:
+            self._native_rows = (ctypes.c_int8 * len(self._rows)).from_buffer_copy(self._rows)
+            self._native_scales = (ctypes.c_uint16 * count)(*self._scale)
         self.classes = 0
         if "PROB" in sections:
             self._load_probe(sections["PROB"])
@@ -237,6 +259,8 @@ class PyEngine:
         dims, rows, scales = self.dims, self._rows, self._scale
         total = [0] * dims
         words = known = 0
+        use_native = native.lib is not None and hasattr(self, "_native_rows") and len(text) <= 1_000_000
+        all_ids = []
         for word in text.split(b" "):
             if not word:
                 continue
@@ -245,6 +269,9 @@ class PyEngine:
             if not ids:
                 continue
             known += 1
+            if use_native:
+                all_ids.extend(ids)
+                continue
             for token in ids:
                 scale = scales[token]
                 if not scale:
@@ -252,6 +279,13 @@ class PyEngine:
                 row = rows[token * dims:(token + 1) * dims]
                 for d in range(dims):
                     total[d] += row[d] * scale
+        if use_native and all_ids:
+            token_ids = (ctypes.c_uint32 * len(all_ids))(*all_ids)
+            sums = (ctypes.c_int64 * dims)()
+            if native.lib.kb_embedding_sum(token_ids, len(all_ids), self._native_rows, len(self._native_rows),
+                                           self._native_scales, len(self._native_scales), dims, sums):
+                raise IndexError("token id outside the meaning table")
+            total = list(sums)
         self.last_words = words
         norm = 0.0
         for value in total:

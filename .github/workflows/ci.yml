@@ -23,6 +23,30 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+  # The optional Rust native core: build it, then prove the Sense tests pass with it on and off
+  # (the Python twin is the reference; libkiwibro_native.so is an acceleration, never a requirement).
+  native-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - name: Build the native core
+        run: cargo build --release --offline --manifest-path native/Cargo.toml
+      - name: Run the Sense tests on the native core
+        # kiwibro/native.py looks for native/target/release/libkiwibro_native.so.
+        run: python -m pytest -q tests/test_native.py tests/test_sense.py tests/test_sense_pipeline.py tests/test_sense_sota.py tests/test_steer.py
+      - name: Run the Sense tests on the Python core
+        env:
+          KIWIBRO_NATIVE: "0"
+        run: python -m pytest -q tests/test_native.py tests/test_sense.py tests/test_sense_pipeline.py tests/test_sense_sota.py tests/test_steer.py
+
   # Kiwi Sense on the server through wasmtime (optional at runtime; the Python twin runs without it).
   sense-wasm:
     runs-on: ubuntu-latest
