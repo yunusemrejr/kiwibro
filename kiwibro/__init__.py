@@ -184,7 +184,8 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
     )
     if not app.config.get("TESTING"):
         presence.start()
-    if not app.config.get("TESTING") and os.environ.get("KIWIMIND_AUTOSTART", "1") != "0":
+    if (not app.config.get("TESTING") and os.environ.get("KIWIMIND_AUTOSTART", "1") != "0"
+            and not settings_provider().get("helper_leads")):
         llm.mind().start_background()  # Kiwi Mind is the main brain: have it ready before the first message
     app.extensions["kiwibro_presence"] = presence
     if not app.config.get("TESTING"):

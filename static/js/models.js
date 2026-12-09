@@ -26,14 +26,14 @@ const TASK_TEXT = {
 const STRENGTH_TEXT = { full: "Full strength", half: "Half strength", off: "Switched off" };
 // Spark's download size, used until the download reports its total.
 const SPARK_BYTES = 2608165792;
-const MIND_SENTENCE = "Kiwibro's own model. It runs every chat and picks its skill by itself.";
+const MIND_SENTENCE = "Kiwibro's own model. It runs the chat and picks its skill by itself, unless a helper leads.";
 const MIND_EXPERTS = [
   { target: "legacy", key: "legacy", label: "Legacy Qwen expert", bytes: 487066520,
     description: "Answers offline when the primary Kiwi Mind runtime is unavailable. Uses Node.js." },
   { target: "memory", key: "memory_expert", label: "Memory expert", bytes: 396704608,
     description: "A trained Qwen3-0.6B model that extracts durable memories in the background. Uses llama.cpp." },
 ];
-const MIND_HELPERS = "Optional. A helper writes the answers Kiwi Mind marks as heavy.";
+const MIND_HELPERS = "Optional. A helper writes the answers Kiwi Mind marks as heavy, or every answer when it leads the chat.";
 const NO_HELPER = "none";
 
 /* ---------- Formatting ---------------------------------------------------- */
@@ -860,6 +860,7 @@ export function createModelsView({ dialog, api, getState, actions }) {
     const nodes = [];
     if (model.id === currentModel()) {
       nodes.push(el("span", { class: "mdl-inuse" }, [icon("check"), mindUsable() ? "Helper" : "In use"]));
+      if (mindUsable()) nodes.push(leadSwitch());
     } else {
       if (model.loaded) nodes.push(el("span", { class: "mdl-muted", text: "Loaded" }));
       nodes.push(
@@ -879,6 +880,23 @@ export function createModelsView({ dialog, api, getState, actions }) {
       );
     }
     return nodes;
+  }
+
+  /** On the chosen helper's row: let it write every turn instead of only the ones Kiwi Mind hands over. */
+  function leadSwitch() {
+    const control = el("button", {
+      class: "switch",
+      type: "button",
+      role: "switch",
+      "aria-checked": String(Boolean(getState().settings?.helper_leads)),
+    });
+    control.addEventListener("click", async () => {
+      const next = control.getAttribute("aria-checked") !== "true";
+      control.setAttribute("aria-checked", String(next));
+      const saved = await attempt(control, () => actions.patchSettings({ helper_leads: next }));
+      if (!saved) control.setAttribute("aria-checked", String(!next));
+    });
+    return el("label", { class: "mdl-lead" }, [el("span", { text: "Leads the chat" }), control]);
   }
 
   /** The first row under Helper models: Kiwi Mind alone answers. */

@@ -222,6 +222,16 @@
   white-space: nowrap;
 }
 
+.mdl-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
 .mdl-inuse .icon {
   width: 14px;
   height: 14px;

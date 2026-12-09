@@ -201,7 +201,7 @@ class Readiness:
 
     def _run(self, job: _Job) -> None:
         try:
-            model = job.model or self.llm.resolve_model()
+            model = job.model or self.llm.lead_model()
         except LLMError as exc:
             self._set(model=job.model, phase="error", detail=exc.message, context_length=None)
             return

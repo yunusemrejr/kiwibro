@@ -384,6 +384,19 @@ class LLMClient:
             return by_id[chosen]
         return by_id.get(self.direct_engine().canonical(chosen)) if self.direct_on() else None
 
+    def leading_helper(self) -> dict[str, Any] | None:
+        """The chosen helper when the user set it to write every turn (``helper_leads``) and Kiwi Mind could
+        otherwise lead; None otherwise. Clearing the helper switches the effect off without touching the flag."""
+        if not self._settings().get("helper_leads") or not self.mind().usable():
+            return None
+        return self.helper()
+
+    def lead_model(self, requested: str | None = None) -> str:
+        """The model whose request comes first: the leading helper, else the one ``resolve_model`` names. Warm-ups
+        use this so a leading helper is loaded instead of Kiwi Mind's own model."""
+        helper = self.leading_helper()
+        return str(helper["id"]) if helper is not None else self.resolve_model(requested)
+
     def _adapter_model(self, model: str) -> str | None:
         if model == KIWIMIND:
             from .mind.native_generic import NATIVE_MODEL
@@ -589,7 +602,11 @@ class LLMClient:
         if self.direct_on():
             from .engine import adapt_payload
 
-            payload = adapt_payload(payload)
+            try:
+                family = self.direct_engine().family(model)
+            except Exception:  # noqa: BLE001 - a profile lookup must never fail a request
+                family = None
+            payload = adapt_payload(payload, family)
             try:  # task adapters: which LoRA is on for this request (adapters.py)
                 lora = self.direct_engine().lora_for(model, messages, off=adapters_off, task=adapter_task)
             except Exception:  # noqa: BLE001 - an adapter problem must never fail a request
@@ -917,7 +934,17 @@ class LLMClient:
         extra: Mapping[str, Any] | None = None,
         abort: threading.Event | None = None,
     ) -> Completion:
-        if model in ("", KIWIMIND):
+        lead = self.leading_helper()
+        if lead is not None and model in ("", KIWIMIND, lead["id"]) and not (
+            model == KIWIMIND and self.mind().sees() and _has_pictures(messages)
+        ):
+            # The helper leads the chat: Kiwi Mind's big model stays asleep for routine work. Background jobs go to
+            # the little CPU helper, and anything else to the helper itself.
+            little = self._little_complete(messages, max_tokens, temperature, abort)
+            if little is not None:
+                return little
+            model = str(lead["id"])
+        elif model in ("", KIWIMIND):
             mind = self.mind()
             if mind.native_mode:
                 from .mind.little import current_job

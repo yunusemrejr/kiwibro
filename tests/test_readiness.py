@@ -30,6 +30,9 @@ class FakeLLM:
     def resolve_model(self, requested: str | None = None) -> str:
         return "m"
 
+    def lead_model(self, requested: str | None = None) -> str:
+        return self.resolve_model(requested)
+
     def list_models(self, force: bool = False) -> list[dict[str, Any]]:
         return [dict(self.model)]
 

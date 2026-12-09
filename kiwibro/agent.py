@@ -655,7 +655,8 @@ class Turn:
     said_offline: bool = False  # a reply of this turn already starts with the no-connection line
     lead: str | None = None  # the helper model that writes this turn from here on, because Kiwi Mind was stuck
     lead_name: str = ""
-    lead_said: bool = False  # the user has been told that the helper took over
+    lead_said: bool = False  # the helper's lead has been announced
+    lead_chosen: bool = False  # the user set the helper to lead (helper_leads): no takeover wording, no warning about earlier replies
     lead_lost: bool = False  # the helper could not answer: Kiwi Mind finishes the turn
     repairs_failed: int = 0  # corrected attempts at Kiwi Mind's replies that came back wrong again
     prompt_changed: bool = False  # earlier replies were set aside: the history is cut again before the next request
@@ -987,6 +988,9 @@ class AgentManager:
         turn.reading = self._read_message(turn, settings)
         turn.reaction = self._read_reaction(turn, settings)
         turn.visual_brief = self._visual_brief(turn)
+        if settings.get("helper_leads"):
+            self._helper_leads(turn, "the user set the helper to lead", chosen=True)
+            model = turn.model
         if turn.reaction is not None and not turn.reaction.asks:
             # The answer the user turned down is cut out of the history before it is built, and when a helper
             # model is chosen, it writes the new one: Kiwi Mind wrote the answer that was turned down.
@@ -3054,19 +3058,21 @@ class AgentManager:
             log.warning("review prompt failed", exc_info=True)
             return ""
 
-    def _helper_leads(self, turn: Turn, why: str) -> bool:
-        """Kiwi Mind is stuck: the model the user selected writes everything left of this turn, tool calls
-        included, as it did before Kiwi Mind existed. The next turn starts on Kiwi Mind again. False when
-        no helper is chosen, or it already leads or could not start."""
+    def _helper_leads(self, turn: Turn, why: str, *, chosen: bool = False) -> bool:
+        """The model the user selected writes everything left of this turn, tool calls included, as it did
+        before Kiwi Mind existed: because Kiwi Mind is stuck (the next turn starts on Kiwi Mind again), or, with
+        ``chosen``, because the user set the helper to lead every turn. False when no helper is chosen, or it
+        already leads or could not start."""
         if turn.model != KIWIMIND or turn.lead_lost or turn.direct_image:
             return False
         helper = self.llm.helper()
         if helper is None:
             return False
         turn.lead, turn.lead_name = str(helper["id"]), str(helper.get("name") or helper["id"])
+        turn.lead_chosen = chosen
         turn.model = turn.lead
         turn.inference["helper_led"] = why
-        log.info("turn %s: %s takes over (%s)", turn.conversation_id, turn.lead_name, why)
+        log.info("turn %s: %s leads (%s)", turn.conversation_id, turn.lead_name, why)
         return True
 
     def _repair_failed(self, turn: Turn) -> None:
@@ -3119,7 +3125,8 @@ class AgentManager:
             tool_list = tools_now if tool_list is not None and not answer_only else None
         if turn.lead and model == turn.lead and not turn.lead_said:
             turn.lead_said = True
-            turn.emit("status", {"phase": "thinking", "label": f"{turn.lead_name} is taking over."})
+            if not turn.lead_chosen:
+                turn.emit("status", {"phase": "thinking", "label": f"{turn.lead_name} is taking over."})
             turn.emit("brain", {"brain": "helper", "name": turn.lead_name, "lead": True})
         temperature = float(settings.get("temperature", config.DEFAULT_TEMPERATURE))
         if cool:  # a corrected attempt: less chance, same prompt prefix
@@ -3847,7 +3854,7 @@ class AgentManager:
             turn.visual_brief.note() if turn.visual_brief else "",
             guidance_note, ready_part, earlier_part, specialist_part, knowledge_part, learned,
             turn.reaction.note() if turn.reaction is not None else "",
-            prompts.TAKING_OVER if turn.lead else "",
+            prompts.TAKING_OVER if turn.lead and not turn.lead_chosen else "",
             self._standing_reminders(turn, settings, memory_block),
         ]
         body = "\n\n".join(block.strip() for block in blocks if block and block.strip())

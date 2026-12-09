@@ -49,9 +49,9 @@ def error_body(code: str, message: str) -> dict[str, Any]:
     return {"error": {"code": code, "message": message}}
 
 
-# Settings that change the prompt prefix (message 0 or the tool list): a change re-warms.
+# Settings that change the prompt prefix (message 0 or the tool list), or which model gets it: a change re-warms.
 PREFIX_SETTINGS = frozenset({
-    "user_name", "workspace", "agent_enabled", "tool_profile", "reasoning",
+    "helper_leads", "user_name", "workspace", "agent_enabled", "tool_profile", "reasoning",
     "autonomy", "direct_runtime", "direct_models_dir", "direct_threads", "direct_gpu",
 })
 # Settings that change how the engine launches llama.cpp: running servers restart.

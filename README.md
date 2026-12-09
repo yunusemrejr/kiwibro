@@ -27,8 +27,10 @@ itself with [llama.cpp](https://github.com/ggml-org/llama.cpp); no other app is 
   CPU deployments.
 - **Helper models.** Download a model from Hugging Face inside the app, or use the ones LM
   Studio already downloaded. Kiwi Mind stays in charge of tools and steps and hands a
-  heavy answer to the helper. Swap or drop the helper mid-chat; memories, notes and
-  transcripts stay.
+  heavy answer to the helper. Switch on *Leads the chat* for a helper and it writes
+  every turn instead; Kiwi Mind still reads your messages, saves memories and answers
+  when the helper cannot, and its large model loads only then. Swap or drop the helper
+  mid-chat; memories, notes and transcripts stay.
 - **Kiwi Sense.** A 5.5 MB reading model (WebAssembly) reads each message before the model
   does and watches each reply as it streams.
   A model that claims to be another assistant, says it cannot search when it can, or
@@ -227,6 +229,14 @@ delete any of them.
 *Notes* is a notebook for longer things: lists, plans, findings. Kiwibro writes to it
 with its `note` tool when you ask ("save that as a note"), reads the relevant notes at
 the start of a turn, and you can write there yourself, in Markdown, with tags and pins.
+
+Some model families run with settings of their own (`kiwibro/families.py`). Nanbeige4.3-3B
+loops its 22 layers twice per token, so its memory of the chat is as large as a 44-layer
+model's. Its official files were trained with that memory compressed, and Kiwibro runs
+them the same way: on the laptop above, a 32K window takes 5.8 GB of graphics memory
+instead of 8.9 GB, and the model loads in 4.5 s instead of 9.1 s, at the same writing speed.
+It also gets the sampling its model card asks for and the tool-call format its adapter
+was trained on.
 
 ### Long chats
 

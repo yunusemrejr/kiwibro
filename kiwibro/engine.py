@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 import requests
 
 from . import adapters as adapters_mod
+from . import families
 from . import gguf
 
 log = logging.getLogger(__name__)
@@ -565,14 +566,14 @@ def _free_port() -> int:
 # --- payload -------------------------------------------------------------------------
 
 
-def adapt_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def adapt_payload(payload: dict[str, Any], family: families.Family | None = None) -> dict[str, Any]:
     """A chat request body as llama-server wants it.
 
     ``reasoning_effort: "none"`` is understood natively (thinking off). Other
     effort words are template-specific (spark-x2.6 raises on "medium"), so they
     become a plain thinking-on switch. Knobs llama.cpp has no use for are dropped.
     """
-    out = {k: v for k, v in payload.items() if k not in UNSUPPORTED_KEYS}
+    out = families.request_defaults(family, {k: v for k, v in payload.items() if k not in UNSUPPORTED_KEYS})
     out.setdefault("cache_prompt", True)
     if out.get("tools"):
         # Kiwibro asks for independent calls in one reply (fewer rounds, fewer prefills);
@@ -806,8 +807,10 @@ def server_args(
         args.append("--kv-unified")  # one KV pool: a long chat may use most of the window
     if has("--jinja"):
         args.append("--jinja")  # the model's own template: tool calls and the thinking switch
+    family = families.family_of(model.arch)
     if has("--flash-attn"):
-        args += ["--flash-attn", "auto"]
+        args += ["--flash-attn", families.flash_attn(family)]
+    args += families.server_flags(family, model.quantization, has)
     if has("--reasoning-format") and model.source != SOURCE_MIND:
         args += ["--reasoning-format", "deepseek"]  # managed models use template auto-detection
     if has("--cache-reuse"):
@@ -1011,6 +1014,11 @@ class DirectEngine:
         name = wanted.rsplit("/", 1)[-1]
         matches = [model for model in models if name in model.aliases]
         return matches[0] if len(matches) == 1 else None
+
+    def family(self, model_id: str | None) -> families.Family | None:
+        """The runtime profile for ``model_id``'s architecture, if Kiwibro has one (families.py)."""
+        model = self.find(model_id)
+        return families.family_of(model.arch) if model is not None else None
 
     def canonical(self, model_id: str | None) -> str | None:
         """The id this engine uses for ``model_id`` (an alias or an id an older version saved)."""
