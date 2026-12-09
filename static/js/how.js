@@ -996,7 +996,7 @@ const STOPS = [
       ],
       app: [
         ["Spark pack", "llama.cpp loads the IQ2_M trunk and switches the route and skill adapters automatically. The vision file supplies the image encoder and projector. The pack manifest lists the file checksums."],
-        ["Optional answer model", "The helper you choose can write a heavy answer after Kiwi Mind has gathered evidence. It can also take over a turn when the app detects repeated failures."],
+        ["Optional answer model", "The helper you choose can write a heavy answer after Kiwi Mind has gathered evidence. It can also take over a turn when the app detects repeated failures. Switch on Leads the chat for that helper and it writes every turn from the first round; Kiwi Mind keeps reading your messages and saving memories, and answers when the helper cannot."],
         ["Memory expert", "A Qwen3 0.6B fine-tuned on a Colab L4 runs at Q4_K_M on two low-priority CPU threads. The app checks its proposed facts against what you wrote. It yields to active chat and unloads after five idle minutes."],
         ["Memory evaluation", "On 60 synthetic transcripts the trained expert recovered 39 of 51 expected facts, up from 25 for stock Qwen3. Median warm extraction dropped from 1.46 to 0.45 seconds on the same CPU. Both models missed some facts."],
         ["Text fallback", "Kiwi Mind 2.0.1 uses its earlier Qwen3 0.6B trunk, control head and seven skill adapters through WebAssembly on Node.js. It starts on demand when the Spark pack or runtime is unavailable."],

@@ -4,7 +4,7 @@
  */
 
 import { attachmentChips } from "./attachments.js";
-import { renderMarkdown } from "./markdown.js";
+import { renderMarkdown, stableMarkdownEnd } from "./markdown.js";
 import { enhanceRendered, handleRichClick } from "./richblocks.js";
 import { detailBlock } from "./showfiles.js";
 import { renderSenseTrace } from "./sense_panel.js";
@@ -207,7 +207,7 @@ function approvalDetailRows(approval) {
   return rows;
 }
 
-function buildApprovalCard(approval, resolve) {
+function buildApprovalCard(approval, resolve, trail = null) {
   const tool = approval.tool || "tool";
   // The safety level (when present) grades this specific call, not just the tool.
   const level = riskLevel(approval.level || approval.risk);
@@ -311,6 +311,15 @@ function buildApprovalCard(approval, resolve) {
         : decision === "always"
           ? chatScope ? "Allowed in this chat" : "Always allowed"
           : "Denied");
+    if (trail) {
+      // The answer belongs to the call's own row in the trail: the card steps aside.
+      const hadFocus = card.contains(document.activeElement);
+      trail.setOutcome(label, approved);
+      card.remove();
+      if (hadFocus) trail.focus();
+      announce(approved ? "Tool call approved" : "Tool call denied");
+      return;
+    }
     card.append(
       el("div", { class: "approval-resolved" }, [
         icon(approved ? "check" : "ban"),
@@ -366,6 +375,7 @@ function createToolRow(entry) {
     el("span", { class: "tool-icon" }, [icon(toolIcon(name))]),
     el("span", { class: "tool-name", text: toolLabel(name) }),
     el("span", { class: "tool-summary", text: toolSummary(name, args) || summary }),
+    el("span", { class: "tool-outcome", hidden: true }),
     el("span", { class: "tool-duration", hidden: true }),
     el("span", { class: "tool-status" }, [el("span", { class: "spinner" })]),
     icon("chevron-right", "tool-chevron"),
@@ -393,10 +403,27 @@ function createToolRow(entry) {
 
   const api = {
     id: entry.id,
+    name,
     node,
+    get awaitingAnswer() {
+      return node.classList.contains("is-running") && !node.classList.contains("is-waiting");
+    },
+    setWaiting() {
+      node.classList.add("is-waiting");
+    },
+    setOutcome(label, approved) {
+      node.classList.remove("is-waiting");
+      node.dataset.outcome = approved ? "allowed" : "denied";
+      const outcome = node.querySelector(".tool-outcome");
+      outcome.textContent = label;
+      outcome.hidden = false;
+    },
+    focus() {
+      row.focus({ preventScroll: true });
+    },
     addResult(next) {
       result = next;
-      node.classList.remove("is-running");
+      node.classList.remove("is-running", "is-waiting");
       node.classList.add(next.ok === false ? "is-fail" : "is-ok");
       const status = node.querySelector(".tool-status");
       status.replaceChildren(icon(next.ok === false ? "x" : "check"));
@@ -411,7 +438,7 @@ function createToolRow(entry) {
       if (expanded) renderDetail();
     },
     fail() {
-      node.classList.remove("is-running");
+      node.classList.remove("is-running", "is-waiting");
       node.classList.add("is-fail");
       node.querySelector(".tool-status")?.replaceChildren(icon("x"));
       if (expanded) renderDetail();
@@ -471,8 +498,29 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
   function renderSegment(turn, withCaret) {
     const segment = turn.segment;
     if (!segment) return;
-    segment.element.innerHTML = renderMarkdown(segment.text);
-    if (withCaret) injectCaret(segment.element);
+    const host = segment.element;
+    if (!withCaret) {
+      host.innerHTML = renderMarkdown(segment.text);
+      segment.stableEnd = 0;
+      segment.stableNodes = 0;
+      return;
+    }
+    // While streaming, only the part after the last finished block is rendered again;
+    // the blocks before it keep their nodes. Rendering all of a long reply on every
+    // flush made each flush slower than the one before.
+    const end = stableMarkdownEnd(segment.text, segment.stableEnd || 0);
+    const keep = segment.stableNodes || 0;
+    while (host.childNodes.length > keep) host.lastChild.remove();
+    const stage = document.createElement("template");
+    if (end > (segment.stableEnd || 0)) {
+      stage.innerHTML = renderMarkdown(segment.text.slice(segment.stableEnd || 0, end));
+      host.append(stage.content);
+      segment.stableEnd = end;
+      segment.stableNodes = host.childNodes.length;
+    }
+    stage.innerHTML = renderMarkdown(segment.text.slice(segment.stableEnd || 0));
+    host.append(stage.content);
+    injectCaret(host);
   }
 
   function flushSegment(turn) {
@@ -839,7 +887,11 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
           }
           list.append(toolEntry.node);
         }
-        if (list.children.length) flow.append(list);
+        if (list.children.length) {
+          const last = flow.lastElementChild;
+          if (last?.classList.contains("tool-list")) last.append(...list.children);
+          else flow.append(list);
+        }
       }
 
       const senseTrace = message.meta?.sense || message.sense;
@@ -930,6 +982,8 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
       }
       if (turn.segment) {
         turn.segment.text = text;
+        turn.segment.stableEnd = 0; // the text before may have changed
+        turn.segment.stableNodes = 0;
         scheduleRender(turn);
       }
     },
@@ -978,8 +1032,14 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
         name: data.name || data.tool || "tool",
         args: data.args,
       });
-      const list = el("div", { class: "tool-list" }, [entry.node]);
-      turn.flow.append(list);
+      // Consecutive calls (no text between them) read as one trail.
+      let last = turn.flow.lastElementChild;
+      if (last === turn.activity) last = last.previousElementSibling;
+      if (last?.classList.contains("tool-list")) {
+        last.append(entry.node);
+      } else {
+        turn.flow.append(el("div", { class: "tool-list" }, [entry.node]));
+      }
       if (data.id) turn.tools.set(data.id, entry);
       const name = data.name || data.tool || "tool";
       turn.calls.push({ id: data.id || "", name, args: data.args });
@@ -1000,7 +1060,16 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
       closeSegment(turn);
       turn.activity.hidden = true;
       const approvalId = data.approval_id || data.id || "";
-      const card = buildApprovalCard(data, (decision) => resolveApproval(approvalId, decision));
+      // The call this approval is about is the latest one of that tool still running.
+      const callId = data.call_id || data.tool_call_id || "";
+      let trail = callId ? turn.tools.get(callId) : null;
+      if (!trail) {
+        for (const entry of turn.tools.values()) {
+          if (entry.name === (data.tool || data.name) && entry.awaitingAnswer) trail = entry;
+        }
+      }
+      trail?.setWaiting();
+      const card = buildApprovalCard(data, (decision) => resolveApproval(approvalId, decision), trail);
       turn.flow.append(card.node);
       pendingApprovals.set(approvalId, card);
       announce("Kiwibro needs approval to continue");

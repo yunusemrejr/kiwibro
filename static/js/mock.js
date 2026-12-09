@@ -289,6 +289,7 @@ export class MockBackend {
     this.mindFinished = false;
     this.settings = {
       model: "qwen3.8-2b",
+      helper_leads: false,
       server_url: "",
       agent_enabled: true,
       memory_enabled: true,
@@ -1541,6 +1542,41 @@ Ask me to *find something online*, *edit a file* or *run a command*. I ask befor
       tool_name: "web_search",
       meta: { ok: true, duration_ms: 842 },
     });
+
+    // Further rounds in the same turn: they join the first as one trail.
+    const extraRounds = [
+      {
+        name: "fetch_page",
+        args: { url: SEED_NEWS[0].url },
+        duration_ms: 1310,
+        preview: `${SEED_NEWS[0].title}\n${SEED_NEWS[0].url}\n\nIsland sanctuaries are reporting steady kiwi population growth.`,
+      },
+      {
+        name: "read_file",
+        args: { path: "notes/kiwi-sightings.md" },
+        duration_ms: 38,
+        preview: "# Kiwi sightings\n\n- Rowi: 3 this season\n- Haast tokoeka: 1",
+      },
+    ];
+    for (const round of extraRounds) {
+      const roundId = `call_mock_${++turn.toolCallSeq}`;
+      send("tool_call", { id: roundId, name: round.name, args: round.args, risk: "low", requires_approval: false });
+      await wait(420);
+      send("tool_result", { id: roundId, name: round.name, ok: true, duration_ms: round.duration_ms, preview: round.preview });
+      this._addMessage(conversation, {
+        role: "assistant",
+        content: "",
+        model: turn.model,
+        tool_calls: [{ id: roundId, type: "function", function: { name: round.name, arguments: JSON.stringify(round.args) } }],
+      });
+      this._addMessage(conversation, {
+        role: "tool",
+        content: round.preview,
+        tool_call_id: roundId,
+        tool_name: round.name,
+        meta: { ok: true, duration_ms: round.duration_ms },
+      });
+    }
 
     const summary = `Here's the short version:
 

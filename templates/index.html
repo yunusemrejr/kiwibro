@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f5f1e6">
+  <meta name="theme-color" content="#fafaf6">
   <meta name="description" content="Kiwibro — a local AI agent that lives on your machine.">
   <title>Kiwibro</title>
   <script>
@@ -14,7 +14,7 @@
         if (saved === "dark") {
           document.documentElement.setAttribute("data-theme", "dark");
           var meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute("content", "#191512");
+          if (meta) meta.setAttribute("content", "#1d140d");
         }
       } catch (_) {}
     })();
@@ -32,6 +32,7 @@
   <link rel="stylesheet" href="/static/css/how.css">
   <link rel="stylesheet" href="/static/css/showfiles.css">
   <link rel="stylesheet" href="/static/css/sense_ui.css">
+  <link rel="stylesheet" href="/static/css/studio.css">
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true" focusable="false">
@@ -120,7 +121,6 @@
         </button>
         <button class="icon-btn" id="memory-btn" type="button" aria-label="Memory" title="Memory">
           <svg class="icon" aria-hidden="true"><use href="#i-bookmark"/></svg>
-          <span class="icon-badge" id="memory-badge" hidden>0</span>
         </button>
         <button class="icon-btn" id="settings-btn" type="button" aria-label="Settings" title="Settings — Ctrl+,">
           <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>
@@ -151,9 +151,9 @@
               <span class="place-name">Models</span>
               <span class="place-count" id="place-models-count"></span>
             </button>
-            <button class="place" id="place-how" type="button">
+            <button class="place" id="place-how" type="button" aria-label="How it works">
               <svg class="icon" aria-hidden="true"><use href="#i-route"/></svg>
-              <span class="place-name">How it works</span>
+              <span class="place-name">How</span>
             </button>
           </nav>
           <div class="conv-filter"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="conv-search" placeholder="Filter chats…" aria-label="Filter chats" autocomplete="off" spellcheck="false"></div>
@@ -162,16 +162,6 @@
           <div class="conv-list" id="conv-list"></div>
           <p class="conv-empty" id="conv-empty" hidden>No chats yet.</p>
         </nav>
-        <div class="sidebar-footer">
-          <button class="sidebar-stat sidebar-model" id="sidebar-model" type="button" title="Models">
-            <span class="status-dot" id="sidebar-dot" data-tone="idle" aria-hidden="true"></span>
-            <span id="sidebar-model-name">—</span>
-          </button>
-          <span class="sidebar-sense" id="sidebar-sense-status" title="Kiwi Sense local ML engine">
-            <svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>
-            <span id="sidebar-sense-label">Sense</span>
-          </span>
-        </div>
       </aside>
       <div class="scrim" id="scrim" hidden></div>
 
@@ -292,21 +282,6 @@
               </div>
             </div>
             <form class="composer" id="composer">
-              <div class="sense-strip" id="sense-live-strip" data-state="ready">
-                <div class="sense-strip-bar">
-                  <span class="sense-strip-brand">
-                    <svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>
-                    <span>Sense</span>
-                  </span>
-                  <span class="sense-strip-summary" id="sense-strip-summary">Ready · Hybrid RRF+MMR · Adaptive budget</span>
-                  <button class="sense-strip-toggle" id="sense-strip-toggle" type="button" aria-expanded="false" aria-controls="sense-strip-detail">
-                    <span>Inspect</span>
-                    <svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg>
-                  </button>
-                </div>
-                <div class="sense-strip-progress" aria-hidden="true"><span class="sense-strip-progress-fill" id="sense-strip-progress"></span></div>
-                <div class="sense-strip-detail" id="sense-strip-detail" hidden></div>
-              </div>
               <button class="composer-hint" id="composer-hint" type="button" hidden>
                 <span class="composer-hint-name">/goal</span>
                 <span>keep working and checking until it is right</span>
@@ -315,29 +290,30 @@
               <textarea class="composer-input" id="composer-input" rows="1" maxlength="400000" placeholder="Ask Kiwibro…" autocomplete="off" spellcheck="true"></textarea>
               <div class="composer-bar">
                 <div class="composer-left">
-                  <button class="agent-toggle" id="agent-toggle" type="button" aria-pressed="true" title="Agent mode — tools and memory">
-                    <svg class="icon" aria-hidden="true"><use href="#i-tool"/></svg>
-                    <span>Agent</span>
+                  <button class="dock-switch" id="agent-toggle" type="button" role="switch" aria-checked="true" title="Agent mode: tools and memory">
+                    <span class="dock-switch-track" aria-hidden="true"><span class="dock-switch-knob"></span></span>
+                    <span class="dock-switch-label">Agent</span>
                   </button>
-                  <button class="agent-toggle private-toggle" id="private-toggle" type="button" aria-pressed="false" title="Make this chat private">
-                    <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
-                    <span>Private</span>
+                  <button class="dock-switch private-toggle" id="private-toggle" type="button" role="switch" aria-checked="false" title="Make this chat private">
+                    <span class="dock-switch-track" aria-hidden="true"><span class="dock-switch-knob"></span></span>
+                    <span class="dock-switch-label">Private</span>
                   </button>
                 </div>
                 <div class="composer-right">
-                  <div class="context-ring" id="context-ring" title="Context usage" aria-label="Context usage">
-                    <svg viewBox="0 0 24 24" aria-hidden="true">
-                      <circle class="ring-track" cx="12" cy="12" r="9"/>
-                      <circle class="ring-value" id="ring-value" cx="12" cy="12" r="9"/>
-                    </svg>
-                  </div>
+                  <button class="context-ring" id="context-ring" type="button" title="Context usage" aria-label="Context usage"><span id="context-text">Context</span></button>
                   <button class="send-btn" id="send-btn" type="submit" aria-label="Send message" title="Send" disabled>
                     <svg class="icon" aria-hidden="true"><use href="#i-send"/></svg>
                   </button>
-                  <button class="send-btn stop-btn" id="stop-btn" type="button" aria-label="Stop generating" title="Stop — Esc" hidden>
+                  <button class="send-btn stop-btn" id="stop-btn" type="button" aria-label="Stop generating" title="Stop (Esc)" hidden>
                     <svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg>
                   </button>
                 </div>
+              </div>
+              <div class="sense-strip" id="sense-live-strip" data-state="ready">
+                <span class="sense-strip-brand">Sense</span>
+                <span class="sense-strip-summary" id="sense-strip-summary">Ready</span>
+                <button class="sense-strip-toggle" id="sense-strip-toggle" type="button" aria-expanded="false" aria-controls="sense-strip-detail">Details</button>
+                <div class="sense-strip-detail" id="sense-strip-detail" hidden></div>
               </div>
             </form>
             <div class="workdir" id="workdir" hidden></div>
@@ -351,8 +327,9 @@
   <div class="toast-stack" id="toast-stack" role="status" aria-live="polite"></div>
   <div class="sr-only" id="live-status" role="status" aria-live="polite"></div>
 
-  <dialog class="palette-dialog" id="command-palette" aria-label="Command palette">
+  <dialog class="palette-dialog" id="command-palette" aria-labelledby="palette-title">
     <div class="palette-box">
+      <h2 class="sr-only" id="palette-title">Command palette</h2>
       <div class="palette-search">
         <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
         <input type="search" id="palette-input" placeholder="Search chats, jump to panels, or run a command…" aria-label="Search commands and conversations" autocomplete="off" spellcheck="false">

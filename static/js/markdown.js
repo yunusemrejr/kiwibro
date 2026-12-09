@@ -730,6 +730,51 @@ function mathBlock(lines, start) {
   return null;
 }
 
+// A block that starts like this can still absorb later lines or blocks (lists, quotes,
+// tables, indented code, reference definitions, raw HTML), so a streaming reply is not
+// cut after it.
+const OPEN_ENDED_START = /^(\s*([-*+]|\d+[.)])\s|\s*>|\s*\||\s{4}|\t|\[[^\]]+\]:|\s*<)/;
+
+/**
+ * Where a streaming reply stops changing. Returns the index of the first line after the
+ * last blank line that ends a finished paragraph, heading or closed code fence, so the
+ * text before it renders the same whatever arrives next and need not be rendered again.
+ * `from` is a value this function returned earlier (or 0).
+ */
+export function stableMarkdownEnd(source, from = 0) {
+  const text = String(source ?? "");
+  let end = from;
+  let offset = from;
+  let fence = "";
+  let blockSafe = false;
+  let inBlock = false;
+  while (offset < text.length) {
+    const eol = text.indexOf("\n", offset);
+    if (eol === -1) break; // the last line may still grow
+    const line = text.slice(offset, eol).replace(/\r$/, "");
+    const trimmed = line.trim();
+    offset = eol + 1;
+    if (fence) {
+      const close = trimmed.match(FENCE_CLOSE);
+      if (close && close[1][0] === fence) fence = "";
+      continue;
+    }
+    if (!trimmed) {
+      if (inBlock && blockSafe) end = offset;
+      inBlock = false;
+      continue;
+    }
+    if (!inBlock) {
+      inBlock = true;
+      blockSafe = true;
+      const open = trimmed.match(FENCE);
+      if (open) fence = open[1][0];
+    }
+    if (OPEN_ENDED_START.test(line)) blockSafe = false;
+  }
+  return end;
+}
+
 export function renderMarkdown(source) {
   const text = String(source ?? "").replace(/\r\n?/g, "\n");
   const lines = text.split("\n");

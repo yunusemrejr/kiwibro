@@ -35,7 +35,6 @@ let summaryEl = null;
 let toggleBtn = null;
 let detailEl = null;
 let progressEl = null;
-let sidebarSenseLabel = null;
 
 let isStreaming = false;
 let currentReading = null;
@@ -50,11 +49,8 @@ function warmWasm() {
   loadSense()
     .then((reader) => {
       wasmReader = reader;
-      if (sidebarSenseLabel) sidebarSenseLabel.textContent = "Sense · WASM";
     })
-    .catch(() => {
-      if (sidebarSenseLabel) sidebarSenseLabel.textContent = "Sense";
-    });
+    .catch(() => {});
 }
 
 async function ensureMemories() {
@@ -414,7 +410,6 @@ function init() {
   toggleBtn = $("#sense-strip-toggle");
   detailEl = $("#sense-strip-detail");
   progressEl = $("#sense-strip-progress");
-  sidebarSenseLabel = $("#sidebar-sense-label");
 
   const composerInput = $("#composer-input");
   const composerForm = $("#composer");

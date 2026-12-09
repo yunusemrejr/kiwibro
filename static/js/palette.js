@@ -6,8 +6,8 @@
 import { $, el, icon, clear, announce } from "./ui.js";
 
 const THEME_KEY = "kiwibro-theme";
-const LIGHT_META = "#f5f1e6";
-const DARK_META = "#191512";
+const LIGHT_META = "#fafaf6";
+const DARK_META = "#1d140d";
 
 const IS_MAC = typeof navigator !== "undefined" && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
 
@@ -131,8 +131,8 @@ function readConversations() {
 
 function buildCommands() {
   const theme = getTheme();
-  const agentOn = $("#agent-toggle")?.getAttribute("aria-pressed") === "true";
-  const privateOn = $("#private-toggle")?.getAttribute("aria-pressed") === "true";
+  const agentOn = $("#agent-toggle")?.getAttribute("aria-checked") === "true";
+  const privateOn = $("#private-toggle")?.getAttribute("aria-checked") === "true";
   const sidebarHidden = $("#app")?.getAttribute("data-sidebar") === "hidden";
   const senseExpanded = $("#sense-strip-toggle")?.getAttribute("aria-expanded") === "true";
 

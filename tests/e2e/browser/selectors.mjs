@@ -55,7 +55,7 @@ export const SEL = {
   approvalAllow: ".approval .btn-primary",
   approvalAlways: ".approval .btn-ghost",
   approvalDeny: ".approval .btn-deny",
-  approvalResolved: ".approval.is-resolved",
+  approvalResolved: ".tool-outcome:not([hidden])",
 
   memorySheet: "#memory-sheet",
   memoryList: "#memory-list",

@@ -1,153 +1,204 @@
 /* ==========================================================================
-   Kiwibro — Botanical Studio Notebook × Precision Instrument
-   Dual OKLCH Themes (Sunlit Botanical Paper default, Warm Kauri-Bark Dark).
-   Zero external assets. Hand-written vanilla CSS.
+   Kiwibro: the cut kiwifruit.
+   Flesh green marks live agent work. The golden core marks what needs you.
+   Seed near-black is the ink; the brown skin biases every grey and line.
+   Light theme "cut fruit", dark theme "feather night". Tokens are OKLCH.
+   Fonts are bundled in /static/fonts (SIL OFL); nothing loads from a network.
    ========================================================================== */
 
-/* ---------- Tokens: Light Theme (Sunlit Botanical Paper — default) ------- */
+@font-face {
+  font-family: "Archivo";
+  src: url("/static/fonts/Archivo-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Newsreader";
+  src: url("/static/fonts/Newsreader-Variable.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Newsreader";
+  src: url("/static/fonts/Newsreader-Italic-Variable.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/static/fonts/JetBrainsMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/static/fonts/JetBrainsMono-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ---------- Tokens: light, "cut fruit" ----------------------------------- */
 :root {
   color-scheme: light;
 
-  --font-display: 'Newsreader 16pt', 'Newsreader', Georgia, serif;
-  --font-sans: 'Nunito Sans', 'Archivo', 'Ubuntu', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Ubuntu Mono', monospace;
+  /* Archivo: interface. Newsreader: what Kiwibro writes back. Mono: code only. */
+  --font-sans: "Archivo", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --font: var(--font-sans);
   --mono: var(--font-mono);
 
-  /* Canonical Botanical Studio OKLCH tokens */
-  --bg: oklch(0.968 0.011 88);
-  --bg-rail: oklch(0.945 0.014 86);
-  --surface: oklch(0.992 0.005 88);
-  --surface-2: oklch(0.955 0.012 86);
-  --surface-3: oklch(0.920 0.014 84);
-  --ink: oklch(0.21 0.022 62);
-  --ink-2: oklch(0.42 0.020 66);
-  --ink-3: oklch(0.55 0.016 70);
-  --accent: oklch(0.49 0.145 142);
-  --sense-gold: oklch(0.58 0.140 72);
-  --border: oklch(0.86 0.016 82);
+  /* Ground and ink */
+  --bg: oklch(0.985 0.006 110);
+  --bg-rail: oklch(0.962 0.010 106);
+  --surface: oklch(0.996 0.004 110);
+  --surface-2: oklch(0.952 0.012 104);
+  --surface-3: oklch(0.918 0.015 98);
+  --ink: oklch(0.205 0.014 92);
+  --ink-2: oklch(0.40 0.016 88);
+  --ink-3: oklch(0.50 0.016 84);
+  --border: oklch(0.895 0.014 98);
 
-  /* Semantic surfaces & interactions */
-  --bg-header: oklch(0.978 0.009 88);
+  /* Flesh green: live agent work (running, streaming, an active switch). */
+  --accent: oklch(0.46 0.125 140);
+  --live: oklch(0.72 0.17 130);
+  /* Golden core: needs you (approval, a question waiting). */
+  --need: oklch(0.84 0.15 86);
+  --need-ground: oklch(0.962 0.050 92);
+  --need-line: oklch(0.78 0.12 84);
+  --need-ink: oklch(0.40 0.09 74);
+  --sense-gold: var(--need-ink);
+
+  --bg-header: var(--bg);
   --bg-sidebar: var(--bg-rail);
-  --bg-code: oklch(0.942 0.012 86);
+  --bg-code: oklch(0.968 0.010 104);
   --sheet: var(--surface);
-  --hover-subtle: oklch(0.21 0.022 62 / 0.048);
-  --hover-strong: oklch(0.21 0.022 62 / 0.085);
-  --bar-track: oklch(0.21 0.022 62 / 0.09);
-  --ring-track: oklch(0.21 0.022 62 / 0.14);
-  --scroll-thumb: oklch(0.21 0.022 62 / 0.16);
-  --scroll-thumb-hover: oklch(0.21 0.022 62 / 0.28);
-  --scrim-bg: oklch(0.18 0.018 60 / 0.36);
-  --dock-fade-end: oklch(0.968 0.011 88 / 0);
-  --bubble-bg: oklch(0.935 0.032 138);
-  --bubble-border: oklch(0.49 0.145 142 / 0.24);
+  --hover-subtle: oklch(0.205 0.014 92 / 0.05);
+  --hover-strong: oklch(0.205 0.014 92 / 0.09);
+  --bar-track: oklch(0.205 0.014 92 / 0.09);
+  --ring-track: oklch(0.205 0.014 92 / 0.14);
+  --scroll-thumb: oklch(0.205 0.014 92 / 0.16);
+  --scroll-thumb-hover: oklch(0.205 0.014 92 / 0.28);
+  --scrim-bg: oklch(0.20 0.02 90 / 0.36);
+  --dock-fade-end: oklch(0.985 0.006 110 / 0);
+  --bubble-bg: oklch(0.955 0.030 118);
+  --bubble-border: oklch(0.46 0.125 140 / 0.20);
 
-  /* Legacy text & line aliases */
   --text: var(--ink);
   --text-2: var(--ink-2);
   --muted: var(--ink-3);
-  --faint: oklch(0.54 0.015 70);
+  --faint: oklch(0.52 0.015 84);
   --line: var(--border);
-  --line-2: oklch(0.79 0.018 80);
+  --line-2: oklch(0.82 0.020 92);
+  --trail: oklch(0.64 0.022 90);
+  --field-line: oklch(0.62 0.022 90);
 
-  /* Botanical emerald (accent) */
   --green: var(--accent);
-  --green-bright: oklch(0.43 0.145 142);
-  --green-soft: oklch(0.42 0.132 142);
+  --green-bright: oklch(0.40 0.125 140);
+  --green-soft: oklch(0.42 0.120 140);
   --green-deep: var(--bubble-bg);
-  --green-ink: oklch(0.985 0.006 90);
-  --green-dim: oklch(0.49 0.145 142 / 0.10);
-  --green-line: oklch(0.49 0.145 142 / 0.30);
+  --green-ink: oklch(0.985 0.006 110);
+  --green-dim: oklch(0.72 0.17 130 / 0.16);
+  --green-line: oklch(0.46 0.125 140 / 0.34);
 
-  /* Kiwi-skin ochre (Kiwi Sense, notes, memory) */
-  --tan: var(--sense-gold);
-  --tan-soft: oklch(0.47 0.130 70);
-  --tan-dim: oklch(0.58 0.140 72 / 0.11);
-  --tan-line: oklch(0.58 0.140 72 / 0.32);
+  /* Brown skin: notes and memory */
+  --tan: oklch(0.50 0.065 70);
+  --tan-soft: oklch(0.44 0.065 68);
+  --tan-dim: oklch(0.50 0.065 70 / 0.10);
+  --tan-line: oklch(0.50 0.065 70 / 0.30);
 
-  /* Botanical crimson & ochre for errors and cautions */
-  --orange: oklch(0.52 0.175 18);
-  --orange-soft: oklch(0.47 0.165 18);
-  --orange-dim: oklch(0.52 0.175 18 / 0.10);
-  --amber: var(--sense-gold);
-  --amber-dim: oklch(0.58 0.140 72 / 0.12);
-  --red: oklch(0.52 0.175 18);
+  --orange: oklch(0.52 0.17 28);
+  --orange-soft: oklch(0.47 0.16 28);
+  --orange-dim: oklch(0.52 0.17 28 / 0.10);
+  --amber: var(--need-ink);
+  --amber-dim: oklch(0.84 0.15 86 / 0.22);
+  --red: oklch(0.52 0.17 28);
 
-  --radius: 14px;
-  --radius-sm: 9px;
-  --radius-xs: 6px;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --radius-xs: 5px;
 
-  --shadow-1: 0 1px 2px oklch(0.21 0.022 62 / 0.06), 0 1px 4px oklch(0.21 0.022 62 / 0.04);
-  --shadow-2: 0 6px 20px oklch(0.21 0.022 62 / 0.09), 0 2px 6px oklch(0.21 0.022 62 / 0.05);
-  --shadow-pop: 0 18px 42px oklch(0.21 0.022 62 / 0.16), 0 3px 10px oklch(0.21 0.022 62 / 0.08);
+  --shadow-1: 0 1px 2px oklch(0.2 0.02 90 / 0.06);
+  --shadow-2: 0 6px 20px oklch(0.2 0.02 90 / 0.09), 0 2px 6px oklch(0.2 0.02 90 / 0.05);
+  --shadow-pop: 0 18px 42px oklch(0.2 0.02 90 / 0.16), 0 3px 10px oklch(0.2 0.02 90 / 0.08);
 
   --ease: cubic-bezier(0.2, 0.8, 0.25, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --dur: 0.16s;
 }
 
-/* ---------- Tokens: Dark Theme (Warm Kauri-Bark Obsidian) ---------------- */
+/* ---------- Tokens: dark, "feather night" -------------------------------- */
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: oklch(0.175 0.018 58);
-  --bg-rail: oklch(0.148 0.016 56);
-  --surface: oklch(0.220 0.020 58);
-  --surface-2: oklch(0.260 0.022 60);
-  --surface-3: oklch(0.305 0.022 62);
-  --ink: oklch(0.935 0.012 85);
-  --ink-2: oklch(0.755 0.016 78);
-  --ink-3: oklch(0.600 0.014 74);
-  --accent: oklch(0.76 0.155 136);
-  --sense-gold: oklch(0.76 0.130 78);
-  --border: oklch(0.30 0.018 62);
+  --bg: oklch(0.20 0.020 60);
+  --bg-rail: oklch(0.175 0.020 58);
+  --surface: oklch(0.235 0.022 60);
+  --surface-2: oklch(0.275 0.024 62);
+  --surface-3: oklch(0.315 0.025 64);
+  --ink: oklch(0.935 0.016 96);
+  --ink-2: oklch(0.775 0.018 90);
+  --ink-3: oklch(0.645 0.018 84);
+  --border: oklch(0.325 0.022 62);
 
-  --bg-header: oklch(0.162 0.017 57);
+  --accent: oklch(0.80 0.17 130);
+  --live: oklch(0.80 0.17 130);
+  --need: oklch(0.82 0.145 86);
+  --need-ground: oklch(0.285 0.050 82);
+  --need-line: oklch(0.50 0.095 82);
+  --need-ink: oklch(0.86 0.12 88);
+  --sense-gold: var(--need-ink);
+
+  --bg-header: var(--bg);
   --bg-sidebar: var(--bg-rail);
-  --bg-code: oklch(0.142 0.016 56);
-  --sheet: oklch(0.200 0.019 58);
-  --hover-subtle: oklch(0.935 0.012 85 / 0.055);
-  --hover-strong: oklch(0.935 0.012 85 / 0.10);
-  --bar-track: oklch(0.935 0.012 85 / 0.09);
-  --ring-track: oklch(0.935 0.012 85 / 0.14);
-  --scroll-thumb: oklch(0.935 0.012 85 / 0.15);
-  --scroll-thumb-hover: oklch(0.935 0.012 85 / 0.27);
-  --scrim-bg: oklch(0.10 0.014 55 / 0.62);
-  --dock-fade-end: oklch(0.175 0.018 58 / 0);
-  --bubble-bg: oklch(0.275 0.048 138);
-  --bubble-border: oklch(0.76 0.155 136 / 0.26);
+  --bg-code: oklch(0.175 0.020 58);
+  --sheet: oklch(0.215 0.021 60);
+  --hover-subtle: oklch(0.935 0.016 96 / 0.055);
+  --hover-strong: oklch(0.935 0.016 96 / 0.10);
+  --bar-track: oklch(0.935 0.016 96 / 0.09);
+  --ring-track: oklch(0.935 0.016 96 / 0.14);
+  --scroll-thumb: oklch(0.935 0.016 96 / 0.15);
+  --scroll-thumb-hover: oklch(0.935 0.016 96 / 0.27);
+  --scrim-bg: oklch(0.12 0.016 58 / 0.62);
+  --dock-fade-end: oklch(0.20 0.020 60 / 0);
+  --bubble-bg: oklch(0.29 0.040 120);
+  --bubble-border: oklch(0.80 0.17 130 / 0.22);
 
-  --text: var(--ink);
-  --text-2: var(--ink-2);
-  --muted: var(--ink-3);
-  --faint: oklch(0.57 0.014 72);
-  --line: var(--border);
-  --line-2: oklch(0.36 0.020 64);
+  --faint: oklch(0.60 0.016 82);
+  --line-2: oklch(0.38 0.024 64);
+  --trail: oklch(0.52 0.024 66);
+  --field-line: oklch(0.54 0.024 66);
 
-  --green: var(--accent);
-  --green-bright: oklch(0.83 0.155 134);
-  --green-soft: oklch(0.81 0.125 136);
-  --green-deep: var(--bubble-bg);
-  --green-ink: oklch(0.16 0.025 135);
-  --green-dim: oklch(0.76 0.155 136 / 0.13);
-  --green-line: oklch(0.76 0.155 136 / 0.34);
+  --green-bright: oklch(0.86 0.17 128);
+  --green-soft: oklch(0.84 0.14 130);
+  --green-ink: oklch(0.20 0.030 130);
+  --green-dim: oklch(0.80 0.17 130 / 0.14);
+  --green-line: oklch(0.80 0.17 130 / 0.36);
 
-  --tan: var(--sense-gold);
-  --tan-soft: oklch(0.83 0.115 78);
-  --tan-dim: oklch(0.76 0.130 78 / 0.14);
-  --tan-line: oklch(0.76 0.130 78 / 0.34);
+  --tan: oklch(0.78 0.060 74);
+  --tan-soft: oklch(0.84 0.060 76);
+  --tan-dim: oklch(0.78 0.060 74 / 0.14);
+  --tan-line: oklch(0.78 0.060 74 / 0.34);
 
-  --orange: oklch(0.72 0.165 24);
-  --orange-soft: oklch(0.79 0.145 28);
-  --orange-dim: oklch(0.72 0.165 24 / 0.15);
-  --amber: var(--sense-gold);
-  --amber-dim: oklch(0.76 0.130 78 / 0.15);
-  --red: oklch(0.73 0.160 22);
+  --orange: oklch(0.74 0.15 30);
+  --orange-soft: oklch(0.80 0.13 30);
+  --orange-dim: oklch(0.74 0.15 30 / 0.15);
+  --amber-dim: oklch(0.82 0.145 86 / 0.16);
+  --red: oklch(0.75 0.15 28);
 
-  --shadow-1: 0 1px 2px oklch(0.08 0.01 55 / 0.32);
-  --shadow-2: 0 8px 24px oklch(0.08 0.01 55 / 0.42);
-  --shadow-pop: 0 18px 46px oklch(0.08 0.01 55 / 0.58), 0 2px 10px oklch(0.08 0.01 55 / 0.38);
+  --shadow-1: 0 1px 2px oklch(0.1 0.01 55 / 0.32);
+  --shadow-2: 0 8px 24px oklch(0.1 0.01 55 / 0.42);
+  --shadow-pop: 0 18px 46px oklch(0.1 0.01 55 / 0.58), 0 2px 10px oklch(0.1 0.01 55 / 0.38);
 }
 
 /* ---------- Reset -------------------------------------------------------- */

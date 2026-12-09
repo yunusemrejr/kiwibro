@@ -43,7 +43,6 @@ const els = {
   modelPillName: $("#model-pill-name"),
   offlineNote: $("#offline-note"),
   memoryBtn: $("#memory-btn"),
-  memoryBadge: $("#memory-badge"),
   settingsBtn: $("#settings-btn"),
   newChat: $("#new-chat"),
   convSearch: $("#conv-search"),
@@ -59,9 +58,6 @@ const els = {
   emptyTitle: $("#empty-title"),
   heroSetup: $("#hero-setup"),
   heroSetupText: $("#hero-setup-text"),
-  sidebarModel: $("#sidebar-model"),
-  sidebarModelName: $("#sidebar-model-name"),
-  sidebarDot: $("#sidebar-dot"),
   transcript: $("#transcript"),
   chat: $("#chat"),
   empty: $("#empty-state"),
@@ -75,7 +71,7 @@ const els = {
   agentToggle: $("#agent-toggle"),
   privateToggle: $("#private-toggle"),
   contextRing: $("#context-ring"),
-  ringValue: $("#ring-value"),
+  contextText: $("#context-text"),
   sendBtn: $("#send-btn"),
   stopBtn: $("#stop-btn"),
   memorySheet: $("#memory-sheet"),
@@ -323,6 +319,7 @@ function renderHeaderModel() {
   const mind = state.mind?.usable ? state.mind : null;
   const helper = mind?.helper?.id ? mind.helper : null;
   const helperPart = helper ? modelLabel(helper.id) : "";
+  const leads = Boolean(helper && state.settings?.helper_leads);
   let name = "Kiwibro";
   let tone = "idle";
   let title = "Switch model";
@@ -344,7 +341,9 @@ function renderHeaderModel() {
       tone = "warn";
       title = state.engineMode === "attached" ? "The model server isn't reachable" : "Kiwibro needs its engine";
     } else if (helper) {
-      title = `Kiwi Mind runs the chat. ${helperPart} writes heavy answers.`;
+      title = leads
+        ? `${helperPart} leads the chat. Kiwi Mind steps in if it cannot answer.`
+        : `Kiwi Mind runs the chat. ${helperPart} writes heavy answers.`;
       const ready = state.readiness;
       if (ready && ready.model === helper.id && READINESS_BUSY.has(ready.phase)) {
         tone = "preparing";
@@ -369,8 +368,8 @@ function renderHeaderModel() {
 
   if (helper) {
     els.modelPillName.replaceChildren(
-      el("span", { class: "model-pill-main", text: name }),
-      el("span", { class: "model-pill-helper", text: `+ ${helperPart}` }),
+      el("span", { class: "model-pill-main", text: leads ? helperPart : name }),
+      el("span", { class: "model-pill-helper", text: leads ? "leads" : `+ ${helperPart}` }),
     );
   } else {
     els.modelPillName.textContent = name;
@@ -379,14 +378,6 @@ function renderHeaderModel() {
   els.modelDot.dataset.tone = tone;
   els.modelPill.title = title;
   els.offlineNote.hidden = state.unreachable || state.online !== false;
-  els.sidebarModelName.textContent = state.unreachable
-    ? "Offline"
-    : mind
-      ? (helper ? `Kiwi Mind + ${helperPart}` : "Kiwi Mind")
-      : !state.engineOk
-        ? state.engineMode === "attached" ? "Server off" : "Engine off"
-        : modelLabel(state.currentModel) || "No models";
-  els.sidebarDot.dataset.tone = tone;
   els.placeModelsCount.textContent = state.models.length ? String(state.models.length) : "";
   renderHome();
 }
@@ -436,7 +427,13 @@ function buildModelMenu(menu) {
 
   if (usable) {
     menu.append(el("div", { class: "menu-label", text: "Helper model" }));
-    menu.append(el("div", { class: "menu-note", text: "Kiwi Mind runs the chat. A helper writes the heavy answers." }));
+    const leading = Boolean(choice && choice !== "none" && state.settings?.helper_leads);
+    menu.append(el("div", {
+      class: "menu-note",
+      text: leading
+        ? `${modelLabel(choice)} leads the chat. Kiwi Mind steps in if it cannot answer.`
+        : "Kiwi Mind runs the chat. A helper writes the heavy answers.",
+    }));
     const noneSelected = !choice || choice === "none";
     const none = el(
       "button",
@@ -506,7 +503,8 @@ function buildModelMenu(menu) {
           }),
           el("span", { class: "menu-item-body" }, [
             el("span", { class: "menu-item-name", text: modelLabel(model.id) }),
-            el("span", { class: "menu-item-meta", text: modelPlainLine(model) }),
+            el("span", { class: "menu-item-meta", text: selected && usable && state.settings?.helper_leads
+              ? `Leads the chat · ${modelPlainLine(model)}` : modelPlainLine(model) }),
           ]),
           icon("check", "menu-item-check"),
         ],
@@ -1570,7 +1568,7 @@ function isPrivateNow() {
 
 function renderPrivateToggle() {
   const on = isPrivateNow();
-  els.privateToggle.setAttribute("aria-pressed", String(on));
+  els.privateToggle.setAttribute("aria-checked", String(on));
   els.privateToggle.title = on
     ? "Private chat — nothing from it is remembered or shown to other chats"
     : "Make this chat private";
@@ -1587,7 +1585,7 @@ async function togglePrivate() {
     return;
   }
   const id = state.conversationId;
-  els.privateToggle.setAttribute("aria-pressed", String(next));
+  els.privateToggle.setAttribute("aria-checked", String(next));
   try {
     const data = await api.patchConversation(id, { private: next });
     if (state.conversationId === id) state.conversation = { ...(state.conversation || {}), ...(data?.conversation || {}), private: next };
@@ -1604,12 +1602,12 @@ async function togglePrivate() {
 async function toggleAgent() {
   if (!state.settings) return;
   const next = state.settings.agent_enabled === false;
-  els.agentToggle.setAttribute("aria-pressed", String(next));
+  els.agentToggle.setAttribute("aria-checked", String(next));
   try {
     await patchSettingsAndSync({ agent_enabled: next });
     announce(next ? "Agent mode on" : "Agent mode off");
   } catch (error) {
-    els.agentToggle.setAttribute("aria-pressed", String(!next));
+    els.agentToggle.setAttribute("aria-checked", String(!next));
     toast(error?.message || "Couldn't change agent mode", { tone: "error" });
   }
 }
@@ -1638,13 +1636,14 @@ async function patchSettingsAndSync(patch) {
       updateComposerState();
     }
   }
+  if ("helper_leads" in patch) renderHeaderModel();
   watchReadiness(); // prompt-shaping settings re-warm the model
   return next;
 }
 
 function applySettingsUI() {
   const agentEnabled = state.settings?.agent_enabled !== false;
-  els.agentToggle.setAttribute("aria-pressed", String(agentEnabled));
+  els.agentToggle.setAttribute("aria-checked", String(agentEnabled));
   els.agentToggle.title = agentEnabled
     ? "Agent mode — tools and memory"
     : "Agent mode is off — tools disabled";
@@ -1693,8 +1692,6 @@ async function refreshMemoryCount({ announce = false } = {}) {
 
 function renderMemoryCounts() {
   const count = state.memoriesCount;
-  els.memoryBadge.hidden = count <= 0;
-  els.memoryBadge.textContent = count > 99 ? "99+" : String(count);
   els.sidebarMemoryCount.textContent = count > 0 ? String(count) : "";
   els.placeNotesCount.textContent = state.notesCount > 0 ? String(state.notesCount) : "";
 }
@@ -1705,7 +1702,7 @@ function updateContext(context) {
   let percent = Number(context?.percent);
   if (!Number.isFinite(percent)) percent = budget > 0 ? (used / budget) * 100 : 0;
   percent = Math.min(100, Math.max(0, percent));
-  els.ringValue.style.strokeDashoffset = String(56.55 * (1 - percent / 100));
+  els.contextText.textContent = percent >= 1 ? `${Math.round(percent)}% context` : "Context";
   els.contextRing.dataset.level = percent >= 80 ? "high" : percent >= 55 ? "medium" : "low";
   els.contextRing.classList.toggle("is-idle", !state.conversationId);
   const description = budget
@@ -1913,6 +1910,7 @@ function initSheets() {
     getState: () => state,
     actions: {
       selectModel,
+      patchSettings: patchSettingsAndSync,
       // The set of models or the engine changed: refresh what the rest of the app shows.
       modelsChanged: async () => {
         try {
@@ -2047,7 +2045,6 @@ function initChrome() {
   els.memoryBtn.addEventListener("click", () => memorySheet?.open());
   els.sidebarMemory.addEventListener("click", () => openPlace(memorySheet));
   els.settingsBtn.addEventListener("click", () => settingsSheet?.open());
-  els.sidebarModel.addEventListener("click", () => openPlace(modelsView));
   els.placeNotes.addEventListener("click", () => openPlace(notesView));
   els.placeModels.addEventListener("click", () => openPlace(modelsView));
   els.placeHow.addEventListener("click", () => openPlace(howView));

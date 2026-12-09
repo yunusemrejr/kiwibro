@@ -1,0 +1,987 @@
+/* ==========================================================================
+   Kiwibro "cut fruit" layer: the trail, the approval, the composer strip, the
+   sidebar tiles, the header, code and prose. Loaded after the other sheets; the
+   tokens live at the top of app.css. Motion is transform and opacity only, with
+   one duration (--dur) and one easing (--ease).
+   ========================================================================== */
+
+body {
+  font-family: var(--font-sans);
+  font-optical-sizing: auto;
+}
+
+/* ---------- Header ------------------------------------------------------ */
+.headerbar {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-header);
+}
+
+.brand-name {
+  font-family: var(--font-display);
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.model-pill {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  box-shadow: none;
+  font-weight: 560;
+}
+
+.model-pill-helper {
+  color: var(--ink-3);
+  font-weight: 500;
+}
+
+.palette-trigger {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-2);
+}
+
+.palette-kbd,
+.palette-trigger kbd {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-3);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 560;
+  letter-spacing: 0;
+}
+
+/* ---------- Sidebar: chats lead, the four places sit in a tile row ------ */
+.new-chat {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--ink);
+  background: var(--ink);
+  color: var(--bg);
+  font-weight: 620;
+  box-shadow: none;
+}
+
+.new-chat:hover {
+  background: var(--ink-2);
+}
+
+.new-chat .icon {
+  color: var(--bg);
+}
+
+.places {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin: 10px 0 8px;
+  padding: 0 0 10px;
+}
+
+.place {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: auto;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  text-align: left;
+  transition: border-color var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+
+.place:hover {
+  border-color: var(--line-2);
+  background: var(--surface-2);
+}
+
+.place .icon,
+.place[data-tone="tan"] .icon {
+  width: 16px;
+  height: 16px;
+  color: var(--ink-2);
+}
+
+.place-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 620;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-count {
+  flex: none;
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.place-count:empty {
+  display: none;
+}
+
+.place:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.conv-row.is-active {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+
+/* ---------- Prose: what Kiwibro writes is set as reading text ----------- */
+.msg-assistant .md {
+  font-family: var(--font-display);
+  font-size: 17.5px;
+  line-height: 1.62;
+  color: var(--ink);
+}
+
+.msg-assistant .md h1,
+.msg-assistant .md h2,
+.msg-assistant .md h3,
+.msg-assistant .md h4 {
+  font-family: var(--font-display);
+  font-weight: 640;
+  letter-spacing: -0.01em;
+}
+
+.msg-assistant .md :not(pre) > code {
+  padding: 0.08em 0.38em;
+  border: 0;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.8em;
+}
+
+.msg-assistant .md table,
+.msg-assistant .md .table-wrap {
+  font-family: var(--font-sans);
+}
+
+.msg-user .bubble {
+  border: 1px solid var(--bubble-border);
+  background: var(--bubble-bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  box-shadow: none;
+}
+
+/* ---------- Code blocks: a light panel, a quiet language word ----------- */
+.code-block {
+  margin: 14px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+}
+
+.code-lang {
+  color: var(--ink-3);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 560;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.code-copy {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.code-block pre,
+.code-block code {
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+/* ---------- The trail: an agent's tool rounds as one-line rows ---------- */
+/* One icon per step, set on a hairline that runs from step to step. */
+.tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 8px 0 12px;
+}
+
+.tool {
+  position: relative;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+}
+
+.tool.is-fail {
+  border: 0;
+}
+
+.tool::after {
+  content: "";
+  position: absolute;
+  left: 9.5px;
+  top: 27px;
+  bottom: -6px;
+  width: 1px;
+  background: var(--trail);
+  pointer-events: none;
+}
+
+.tool-list > :last-child::after {
+  display: none;
+}
+
+.tool-row {
+  min-height: 33px;
+  padding: 0 6px 0 0;
+  gap: 10px;
+  border-radius: var(--radius-xs);
+}
+
+.tool-icon,
+.tool.is-ok .tool-icon,
+.tool.is-fail .tool-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--trail);
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--ink-2);
+}
+
+.tool-icon .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.tool.is-running .tool-icon {
+  border-color: var(--live);
+  color: var(--accent);
+}
+
+.tool.is-waiting .tool-icon {
+  border-color: var(--need-line);
+  background: var(--need-ground);
+  color: var(--need-ink);
+}
+
+.tool.is-fail .tool-icon {
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.tool.is-waiting .spinner {
+  display: none;
+}
+
+.tool.is-waiting .tool-status::before {
+  content: "";
+  display: block;
+  width: 8px;
+  height: 8px;
+  margin: 3px;
+  border-radius: 50%;
+  background: var(--need);
+}
+
+/* the answer to an approval, said on the call's own row */
+.tool-outcome {
+  flex: none;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 620;
+}
+
+.tool[data-outcome="denied"] .tool-outcome {
+  color: var(--red);
+}
+
+.tool-name {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.tool-summary {
+  color: var(--ink-2);
+  font-size: 13px;
+}
+
+.tool-duration {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.tool-status {
+  width: 14px;
+  height: 14px;
+}
+
+.tool-status .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.tool-detail {
+  margin: 0 0 6px 30px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+}
+
+.detail-label {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.tool-detail pre {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.spinner {
+  border-color: var(--ring-track);
+  border-top-color: var(--live);
+}
+
+/* ---------- Approval: the one loud card, on the golden core ------------ */
+.approval {
+  margin: 10px 0 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--need-line);
+  border-radius: var(--radius);
+  background: var(--need-ground);
+  box-shadow: none;
+  color: var(--ink);
+}
+
+.approval[data-risk] .approval-tool-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--need);
+  color: oklch(0.22 0.03 80);
+}
+
+.approval-name {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 680;
+}
+
+.approval-sub {
+  color: var(--ink-2);
+  font-size: 13.5px;
+}
+
+.approval-summary {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--need-line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+
+.risk-badge {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--need-ink);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.risk-badge[data-risk="low"] {
+  display: none;
+}
+
+.risk-badge[data-risk="high"] {
+  color: var(--red);
+}
+
+.approval-reasons,
+.approval-more {
+  color: var(--ink-2);
+  font-size: 13px;
+}
+
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.approval .btn {
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  font-weight: 640;
+  box-shadow: none;
+}
+
+.approval .btn-primary {
+  border: 1px solid var(--ink);
+  background: var(--ink);
+  color: var(--bg);
+}
+
+.approval .btn-primary:hover {
+  background: var(--ink-2);
+}
+
+.approval .btn-ghost {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+}
+
+.approval .btn-deny {
+  border: 1px solid var(--ink-3);
+  background: transparent;
+  color: var(--ink);
+}
+
+.approval .btn-deny:hover {
+  background: var(--hover-strong);
+}
+
+/* once answered it steps back into the trail's quiet voice */
+.approval.is-resolved {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0 0 10px;
+  padding: 4px 6px 4px 30px;
+  border: 0;
+  background: transparent;
+}
+
+.approval.is-resolved .approval-head {
+  margin: 0;
+}
+
+.approval.is-resolved .approval-summary,
+.approval.is-resolved .approval-reasons,
+.approval.is-resolved .approval-more,
+.approval.is-resolved .approval-detail,
+.approval.is-resolved .risk-badge,
+.approval.is-resolved .approval-sub {
+  display: none;
+}
+
+.approval.is-resolved .approval-tool-icon {
+  width: 18px;
+  height: 18px;
+  background: transparent;
+  color: var(--ink-3);
+}
+
+.approval.is-resolved .approval-tool-icon .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.approval.is-resolved .approval-resolved {
+  padding: 0;
+}
+
+.approval.is-resolved .approval-name {
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.approval.is-approved .approval-resolved {
+  color: var(--accent);
+}
+
+.approval.is-denied .approval-resolved {
+  color: var(--red);
+}
+
+/* ---------- Kiwi Sense under an answer: one quiet line ------------------ */
+.sense-trace {
+  margin: 0 0 6px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.sense-trace-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  text-align: left;
+}
+
+.sense-trace-toggle:hover {
+  color: var(--ink-2);
+}
+
+.sense-trace-title {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+.sense-trace-meta {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sense-trace-verdict {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--need-ink);
+  font-weight: 600;
+}
+
+.sense-trace-verdict[data-tone="ok"] {
+  display: none;
+}
+
+.sense-trace-drawer {
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+}
+
+/* ---------- Composer: one control strip --------------------------------- */
+.composer {
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: none;
+}
+
+/* the edge of a field is a 3:1 hairline against the ground */
+.composer,
+.conv-filter,
+input:is([type="text"], [type="search"], [type="number"], [type="password"]),
+select {
+  border-color: var(--field-line);
+}
+
+/* focus is one change of the hairline; working is the stop key and a green hairline */
+.composer:focus-within {
+  border-color: var(--ink);
+  box-shadow: none;
+}
+
+.composer:has(.stop-btn:not([hidden])) {
+  border-color: var(--accent);
+}
+
+.composer:has(.stop-btn:not([hidden])):focus-within {
+  border-color: var(--ink);
+}
+
+.composer-input:focus,
+.composer-input:focus-visible {
+  outline: 0;
+}
+
+.composer-input {
+  font-family: var(--font-sans);
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px 6px 10px;
+}
+
+.composer-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  min-width: 0;
+}
+
+.dock-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: 600 13px/1 var(--font-sans);
+  cursor: pointer;
+}
+
+.dock-switch-track {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 18px;
+  border: 1px solid var(--ink-3);
+  border-radius: 9px;
+  background: transparent;
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+
+.dock-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  transition: transform var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+
+.dock-switch[aria-checked="true"] {
+  color: var(--ink);
+}
+
+.dock-switch[aria-checked="true"] .dock-switch-track {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.dock-switch[aria-checked="true"] .dock-switch-knob {
+  background: var(--green-ink);
+  transform: translateX(12px);
+}
+
+.private-toggle[aria-checked="true"] .dock-switch-track {
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.private-toggle[aria-checked="true"] .dock-switch-knob {
+  background: var(--bg);
+}
+
+.dock-switch:hover .dock-switch-track {
+  border-color: var(--ink-2);
+}
+
+.dock-switch:focus-visible,
+.context-ring:focus-visible,
+.sense-strip-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+/* thinking mode: a plain text control beside the switches */
+.think-toggle {
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: 600 13px/1 var(--font-sans);
+}
+
+.think-toggle[data-mode="on"] {
+  background: transparent;
+  color: var(--accent);
+}
+
+.composer-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.context-ring {
+  width: auto;
+  height: auto;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-3);
+  font: 500 12px/1 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.context-ring:hover {
+  color: var(--ink-2);
+}
+
+.context-ring[data-level="medium"] {
+  color: var(--need-ink);
+}
+
+.context-ring[data-level="high"] {
+  color: var(--red);
+}
+
+.send-btn,
+.stop-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-sm);
+  background: var(--ink);
+  color: var(--bg);
+  box-shadow: none;
+}
+
+.send-btn:disabled {
+  background: var(--surface-3);
+  color: var(--ink-3);
+}
+
+/* the Sense reading: one small line of text, no bar */
+.composer .sense-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 7px 14px 9px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-3);
+  font-family: var(--font-sans);
+  font-size: 12px;
+}
+
+.sense-strip-brand {
+  flex: none;
+  color: var(--ink-2);
+  font-weight: 620;
+}
+
+.sense-strip-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sense-strip[data-state="streaming"] .sense-strip-summary {
+  color: var(--accent);
+}
+
+.sense-strip-toggle {
+  flex: none;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: 560 12px/1 var(--font-sans);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--line-2);
+  cursor: pointer;
+}
+
+.composer .sense-strip-detail {
+  flex-basis: 100%;
+  margin-top: 4px;
+}
+
+/* ---------- Empty state: the starters read as an index, not four cards -- */
+.empty-title {
+  font-family: var(--font-display);
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+
+.empty-sub {
+  font-family: var(--font-display);
+  font-style: italic;
+  color: var(--ink-2);
+}
+
+.starters {
+  display: block;
+  width: min(100%, 520px);
+  margin: 18px auto 0;
+  border-top: 1px solid var(--border);
+}
+
+.starter {
+  display: grid;
+  grid-template-columns: 16px 9.5rem 1fr;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink);
+  text-align: left;
+}
+
+.starter:hover {
+  background: var(--hover-subtle);
+}
+
+.starter > .icon {
+  box-sizing: content-box;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-3);
+}
+
+.starter-name {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.starter-ask {
+  color: var(--ink-3);
+  font-size: 13.5px;
+}
+
+@media (max-width: 520px) {
+  .starter {
+    grid-template-columns: 18px 1fr;
+  }
+  .starter-ask {
+    grid-column: 2;
+  }
+  .palette-trigger-label,
+  .palette-trigger .palette-kbd {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .dock-switch,
+  .think-toggle,
+  .context-ring {
+    min-height: 44px;
+  }
+  .sense-strip-toggle {
+    min-height: 32px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-switch-track,
+  .dock-switch-knob {
+    transition: none;
+  }
+}
+
+/* ---------- Reasoning: a quiet line, opened on demand --------------------- */
+.reasoning,
+.reasoning.is-thinking {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.reasoning-toggle {
+  padding-left: 0;
+  color: var(--ink-3);
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.starter > .icon,
+.starter-name,
+.starter-ask {
+  align-self: center;
+  margin: 0;
+  padding: 0;
+  line-height: 1.3;
+}
+
+.starters .starter > .icon {
+  background: transparent;
+  color: var(--ink-3);
+}
+
+/* ---------- How it works: callouts sit on the neutral surface ----------- */
+.how-fact,
+.how-tech-app {
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
+.how-fact-tag,
+.how-tech-app .how-tech-layer {
+  color: var(--ink-2);
+}
