@@ -351,6 +351,15 @@ class PyEngine:
 
     def feature_buckets(self, text: bytes, buckets: int) -> list[int]:
         """The probe's hashed n-gram buckets for a text (training uses this)."""
+        if native._has("kb_sense_feature_buckets") and buckets > 0:
+            cap = 1024
+            buf = (ctypes.c_uint32 * cap)()
+            count = int(native.lib.kb_sense_feature_buckets(text, len(text), buckets, buf, cap))
+            if count > cap:
+                buf = (ctypes.c_uint32 * count)()
+                count = int(native.lib.kb_sense_feature_buckets(text, len(text), buckets, buf, count))
+            if count >= 0:
+                return [int(buf[i]) for i in range(count)]
         hashes = [fnv(word) for word in text.split(b" ") if word][:MAX_WORDS]
         n = len(hashes)
         out: list[int] = []
@@ -406,6 +415,25 @@ class PyEngine:
         head = self.heads[index]
         if head.kind != KIND_TEXT:
             return None
+        if (
+            head.flags == F_WORDS
+            and head.inputs == head.dim
+            and head.buckets > 0
+            and native._has("kb_sense_text_mean_forward")
+            and hasattr(head, "_native_table")
+            and hasattr(head, "_native_weights")
+        ):
+            w1, b1, w2, b2 = head._native_weights
+            result = (ctypes.c_double * head.classes)()
+            rc = int(
+                native.lib.kb_sense_text_mean_forward(
+                    text, len(text),
+                    head._native_table, head.buckets, head.dim, head.scale,
+                    w1, b1, head.hidden, w2, b2, head.classes, result,
+                )
+            )
+            if rc == 0:
+                return list(result)
         inputs: list[float] = []
         if head.flags & F_EMB:
             inputs += self.embed(text)[0]
@@ -447,6 +475,8 @@ class PyEngine:
     # ---- loops ----
 
     def repeat(self, text: bytes) -> float:
+        if native._has("kb_sense_repeat"):
+            return float(native.lib.kb_sense_repeat(text, len(text)))
         hashes = [fnv(word) for word in text.split(b" ") if word][-REPEAT_WORDS:]
         n = len(hashes)
         if n < 12:
@@ -474,6 +504,8 @@ class PyEngine:
         return bins
 
     def lexsim(self, a: bytes, b: bytes) -> float:
+        if native._has("kb_sense_lexsim"):
+            return float(native.lib.kb_sense_lexsim(a, len(a), b, len(b)))
         bins_a, bins_b = self._trigrams(a), self._trigrams(b)
         dot = na = nb = 0
         for x, y in zip(bins_a, bins_b):

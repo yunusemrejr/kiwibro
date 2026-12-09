@@ -173,6 +173,10 @@ def entropy(text: str) -> float:
     """Shannon entropy in bits per character."""
     if not text:
         return 0.0
+    from . import native
+    fast = native.shannon_entropy(text)
+    if fast is not None:
+        return fast
     total = len(text)
     return -sum(count / total * math.log2(count / total) for count in Counter(text).values())
 
@@ -190,8 +194,20 @@ def find_secrets(text: str) -> list[tuple[int, int, str]]:
     if not text:
         return []
     sample = text[:SCAN_CHARS]
-    hits = [(match.start(), match.end(), label) for label, pattern in _SECRET_TOKENS for match in pattern.finditer(sample)]
-    for pattern, min_entropy in _SECRET_VALUES:
+    from . import native
+    mask = native.guard_prefilter(sample)
+    if mask == 0:
+        return []
+    hits: list[tuple[int, int, str]] = []
+    for idx, (label, pattern) in enumerate(_SECRET_TOKENS):
+        if mask is not None and not (mask & (1 << idx)):
+            continue
+        for match in pattern.finditer(sample):
+            hits.append((match.start(), match.end(), label))
+    token_count = len(_SECRET_TOKENS)
+    for idx, (pattern, min_entropy) in enumerate(_SECRET_VALUES):
+        if mask is not None and not (mask & (1 << (token_count + idx))):
+            continue
         for match in pattern.finditer(sample):
             value = match.group(1)
             if not PLACEHOLDER_RE.fullmatch(value) and _plausible_secret(value, min_entropy):

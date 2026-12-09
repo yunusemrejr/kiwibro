@@ -625,9 +625,13 @@ class MemoryEngine:
             importance = max(0.0, min(1.0, float(m.get("importance") or 0)))
             return (2.0 if m.get("pinned") else 0.0) + (1.0 if is_profile(m) else 0.0) + fused.get(m["id"], 0.0) * 30 * (0.7 + 0.3 * decay) + importance * 0.05
 
-        result = recall.mmr_select(kept, score_fn=rank_score,
-                                   sim_fn=lambda a, b: max(0.0, recall.cosine(vectors.get(a["id"]), vectors.get(b["id"]))),
-                                   k=limit, lambda_param=0.74)
+        result = recall.mmr_select_vectors(
+            kept,
+            score_fn=rank_score,
+            vector_fn=lambda item: vectors.get(item["id"]),
+            k=limit,
+            lambda_param=0.74,
+        )
         # Only a memory that matched counts as used; counting every injected one made the
         # same memories win forever (use_count feeds the ranking).
         used = [m["id"] for m in result if m["id"] in relevant_ids]
@@ -664,13 +668,13 @@ class MemoryEngine:
             query_vector = recall.sense_vector(self._vectors, reader, ("query", asked), asked)
             if query_vector is None:
                 return []
-            hits = []
-            for memory in self.db.all_memories():
-                text = str(memory.get("content") or "")
-                vector = recall.sense_vector(self._vectors, reader, memory["id"], text, terms.gist)
-                score = recall.cosine(query_vector, vector)
-                if score >= MEANING_MATCH:
-                    hits.append((score, memory))
+            all_mems = self.db.all_memories()
+            mem_vectors = [
+                recall.sense_vector(self._vectors, reader, m["id"], str(m.get("content") or ""), terms.gist)
+                for m in all_mems
+            ]
+            scores = recall.batch_cosine(query_vector, mem_vectors)
+            hits = [(score, m) for score, m in zip(scores, all_mems) if score >= MEANING_MATCH]
             hits.sort(key=lambda pair: -pair[0])
             if not hits:
                 return []

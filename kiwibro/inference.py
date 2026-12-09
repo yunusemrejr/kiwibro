@@ -554,6 +554,10 @@ def loop_start(text: str, *, repeats: int = 3) -> int | None:
     one at least ``repeats`` times. Lists, FAQs and code (fenced blocks are skipped) never
     fit: their lines differ. Trimming text already known to have collapsed uses
     ``repeats=2`` (the stream it was detected on ran one chunk ahead of it)."""
+    from . import native
+    handled, native_offset = native.loop_start(text, repeats)
+    if handled:
+        return native_offset
     lines: list[tuple[int, str]] = []
     offset, fenced = 0, False
     complete = text[: text.rfind("\n") + 1]  # a line still streaming is not a line yet
@@ -629,6 +633,10 @@ def said_again_at(text: str, *, times: int = 3, lag: int = 0) -> int | None:
     last whole sentence before the first stretch that came back. Text already known to have looped
     is trimmed with ``times=2`` and ``lag`` (the stream it was seen on ran a chunk ahead of it).
     Fenced code is skipped: code repeats legitimately."""
+    from . import native
+    handled, native_offset = native.said_again_at(text, times, lag)
+    if handled:
+        return native_offset
     plain = _CODE_BLOCK.sub(lambda block: " " * len(block.group()), text)
     words = [(match.start(), match.group().lower()) for match in _WORD.finditer(plain)]
     last_line = plain.rfind("\n") + 1

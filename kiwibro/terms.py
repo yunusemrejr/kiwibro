@@ -93,13 +93,15 @@ def stem(word: str) -> str:
 
 def content_words(text: str) -> list[str]:
     """Words that carry meaning (no stop words), in order, without duplicates."""
-    seen: list[str] = []
+    ordered: list[str] = []
+    seen: set[str] = set()
     for word in words(text):
-        if len(word) < 2 or word in STOPWORDS or word.isdigit() and len(word) < 3:
+        if len(word) < 2 or word in STOPWORDS or (word.isdigit() and len(word) < 3):
             continue
         if word not in seen:
-            seen.append(word)
-    return seen
+            seen.add(word)
+            ordered.append(word)
+    return ordered
 
 
 def gist(text: str) -> str:

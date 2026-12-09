@@ -97,18 +97,26 @@ def told(found: list[tuple[str, tuple[str, ...]]], newest: Any = None) -> str:
 # supply stable document IDs and the current text so edits invalidate old vectors.
 from array import array
 from collections import Counter, OrderedDict
+from collections.abc import Mapping
 from math import exp, log1p, sqrt, sumprod
 from threading import Lock
 
 
 def bm25_scores(query_tokens, docs_tokens, *, k1=1.5, b=0.75):
-    docs = [Counter(doc) for doc in docs_tokens]
-    n = len(docs)
+    query_list = list(query_tokens)
+    docs_list = [doc if isinstance(doc, Mapping) else list(doc) for doc in docs_tokens]
+    n = len(docs_list)
     if not n:
         return []
+    if not any(isinstance(doc, Mapping) for doc in docs_list):
+        from . import native
+        fast = native.bm25_scores(query_list, docs_list, float(k1), float(b))
+        if fast is not None:
+            return fast
+    docs = [Counter(doc) for doc in docs_list]
     lengths = [sum(doc.values()) for doc in docs]
     avg = sum(lengths) / n or 1.0
-    query = set(query_tokens)
+    query = set(query_list)
     frequencies = Counter(token for doc in docs for token in query if token in doc)
     weights = {token: log1p((n - count + 0.5) / (count + 0.5)) for token, count in frequencies.items()}
     scores = []
@@ -224,3 +232,39 @@ def cosine(a, b):
     if a is None or b is None or len(a) != len(b):
         return 0.0
     return sumprod(a, b)
+
+
+def batch_cosine(query, vectors):
+    """Cosine of one unit vector against a list of unit vectors (Rust fast path)."""
+    if query is None or not vectors:
+        return [0.0] * len(vectors)
+    if isinstance(query, array) and query.typecode == 'f':
+        from . import native
+        fast = native.batch_cosine_f32(query, vectors)
+        if fast is not None:
+            return fast
+    return [cosine(query, vec) for vec in vectors]
+
+
+def mmr_select_vectors(candidates, *, score_fn, vector_fn, k: int, lambda_param: float = 0.72) -> list:
+    """MMR selection over unit `array('f')` vectors using Rust when available."""
+    if not 0 <= lambda_param <= 1:
+        raise ValueError('lambda_param must be between 0 and 1')
+    items = list(candidates)
+    if not items or k <= 0:
+        return []
+    vectors = [vector_fn(item) for item in items]
+    scores = [float(score_fn(item)) for item in items]
+    from . import native
+    if any(isinstance(v, array) and v.typecode == 'f' for v in vectors):
+        indices = native.mmr_select_f32(scores, vectors, k, float(lambda_param))
+        if indices is not None:
+            return [items[i] for i in indices]
+    by_id = {id(item): (score, vec) for item, score, vec in zip(items, scores, vectors)}
+    return mmr_select(
+        items,
+        score_fn=lambda item: by_id[id(item)][0],
+        sim_fn=lambda a, b: max(0.0, cosine(by_id[id(a)][1], by_id[id(b)][1])),
+        k=k,
+        lambda_param=lambda_param,
+    )

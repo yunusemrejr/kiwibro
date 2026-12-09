@@ -449,6 +449,30 @@ class Workspace:
             compiled = re.compile(re.escape(pattern), flags)
 
         root = self.root
+        if not regex or not any(ch in r"\.^$*+?{}[]()|" for ch in pattern):
+            from . import native
+            search_rel = resolved.relative_to(root).as_posix()
+            fast = native.grep_files(
+                str(root),
+                search_rel,
+                pattern,
+                glob,
+                case_sensitive=case_sensitive,
+                context_lines=context_lines,
+                max_results=max_results,
+                max_read_bytes=MAX_READ_BYTES,
+            )
+            if fast is not None:
+                found = fast.get("matches", [])
+                return {
+                    "pattern": pattern,
+                    "path": self.public(resolved),
+                    "files_searched": int(fast.get("files_searched", 0)),
+                    "matches": found,
+                    "count": len(found),
+                    "truncated": bool(fast.get("truncated", False)),
+                }
+
         matches: list[dict[str, Any]] = []
         files_searched = 0
         truncated = False

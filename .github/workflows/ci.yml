@@ -37,15 +37,17 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest
-      - name: Build the native core
-        run: cargo build --release --offline --manifest-path native/Cargo.toml
-      - name: Run the Sense tests on the native core
+      - name: Test and build the native core
+        run: |
+          cargo test --offline --manifest-path native/Cargo.toml
+          cargo build --release --offline --manifest-path native/Cargo.toml
+      - name: Run the native-accelerated tests with Rust enabled
         # kiwibro/native.py looks for native/target/release/libkiwibro_native.so.
-        run: python -m pytest -q tests/test_native.py tests/test_sense.py tests/test_sense_pipeline.py tests/test_sense_sota.py tests/test_steer.py
-      - name: Run the Sense tests on the Python core
+        run: python -m pytest -q tests/test_native.py tests/test_native_extended.py tests/test_compute.py tests/test_guard.py tests/test_agent_loop.py tests/test_sense.py tests/test_sense_pipeline.py tests/test_sense_sota.py tests/test_steer.py
+      - name: Run the native-accelerated tests on the Python fallback
         env:
           KIWIBRO_NATIVE: "0"
-        run: python -m pytest -q tests/test_native.py tests/test_sense.py tests/test_sense_pipeline.py tests/test_sense_sota.py tests/test_steer.py
+        run: python -m pytest -q tests/test_native.py tests/test_native_extended.py tests/test_compute.py tests/test_guard.py tests/test_agent_loop.py tests/test_sense.py tests/test_sense_pipeline.py tests/test_sense_sota.py tests/test_steer.py
 
   # Kiwi Sense on the server through wasmtime (optional at runtime; the Python twin runs without it).
   sense-wasm:

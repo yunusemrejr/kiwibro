@@ -990,7 +990,63 @@ class _Where:
             tree = ast.parse(expression, mode="eval")
         except SyntaxError as exc:
             raise ValueError('could not read the where clause; try: price > 100 and country == "TR"') from exc
+        self._ast_body = tree.body
         self._predicate = self._build(tree.body)
+
+    def native_clauses(self) -> list[tuple[int, str, str]] | None:
+        """Flatten simple AND-ed predicates for Rust `kb_csv_query`, or None to use Python."""
+        op_names = {
+            ast.Eq: "eq",
+            ast.NotEq: "ne",
+            ast.Lt: "lt",
+            ast.LtE: "le",
+            ast.Gt: "gt",
+            ast.GtE: "ge",
+        }
+        col_index = {name: i for i, name in enumerate(self._columns)}
+
+        def escape(val: str) -> str:
+            return val.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D")
+
+        def collect(node: ast.AST, out: list[tuple[int, str, str]]) -> bool:
+            if isinstance(node, ast.BoolOp):
+                if not isinstance(node.op, ast.And):
+                    return False
+                return all(collect(v, out) for v in node.values)
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                inner = node.operand
+                if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id == "contains":
+                    col = self._column(inner.args[0])
+                    needle = _constant(inner.args[1])
+                    out.append((col_index[col], "ncontains", escape(str(needle))))
+                    return True
+                return False
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "contains":
+                col = self._column(node.args[0])
+                needle = _constant(node.args[1])
+                out.append((col_index[col], "contains", escape(str(needle))))
+                return True
+            if isinstance(node, ast.Compare) and len(node.ops) == 1:
+                col = self._column(node.left)
+                op_t = type(node.ops[0])
+                right = node.comparators[0]
+                if op_t in (ast.In, ast.NotIn):
+                    options = [_constant(item) for item in right.elts]
+                    if not options or any("\x1f" in str(opt) for opt in options):
+                        return False
+                    packed = "\x1f".join(str(opt) for opt in options)
+                    out.append((col_index[col], "in" if op_t is ast.In else "nin", escape(packed)))
+                    return True
+                name = op_names.get(op_t)
+                if name is None:
+                    return False
+                val = _constant(right)
+                out.append((col_index[col], name, escape(str(val))))
+                return True
+            return False
+
+        clauses: list[tuple[int, str, str]] = []
+        return clauses if collect(self._ast_body, clauses) else None
 
     def matches(self, row: dict[str, str]) -> bool:
         return self._predicate(row)
@@ -1142,6 +1198,28 @@ def _markdown(headers: list[str], rows: list[list[str]]) -> str:
 
 
 def _profile(table: _Table, rng: random.Random) -> tuple[str, int]:
+    if table.kind in ("csv", "tsv", "txt"):
+        from . import native
+        fast = native.csv_profile(str(table.path), table._delimiter)
+        if fast is not None:
+            cols = fast["columns"]
+            rows = int(fast["rows"])
+            parts = [f"Rows: {rows}; columns: {len(cols)}", ""]
+            for name, prof in zip(cols, fast["profiles"]):
+                distinct = f"{MAX_DISTINCT}+" if prof["capped"] else str(prof["distinct"])
+                kind = prof["kind"]
+                lines = [f"- {name} ({kind}): {prof['filled']} non-empty, {distinct} distinct"]
+                if kind in ("int", "float"):
+                    approx = "≈ " if prof["median_approx"] else ""
+                    lines.append(
+                        f"  min {_fmt_number(prof['low'])}, max {_fmt_number(prof['high'])}, mean {_fmt_number(prof['mean'])}, "
+                        f"median {approx}{_fmt_number(prof['median'])}, stdev {_fmt_number(prof['stdev'])}"
+                    )
+                elif prof["top"]:
+                    lines.append("  top: " + ", ".join(f"{val} ({cnt})" for val, cnt in prof["top"]))
+                parts.append("\n".join(lines))
+            parts += ["", "First rows:", _markdown(cols, fast["sample"])]
+            return "\n".join(parts), rows
     profiles = {column: _ColumnProfile(rng) for column in table.columns}
     sample: list[dict[str, str]] = []
     rows = 0
@@ -1290,6 +1368,12 @@ def _parse_aggregates(text: str, columns: list[str]) -> list[tuple[str, str | No
     return specs
 
 
+def _dec_fraction(pair: list[Any] | None) -> Fraction | None:
+    if pair is None:
+        return None
+    return Fraction(int(pair[0]), 10 ** int(pair[1]))
+
+
 def _aggregate_mode(
     table: _Table,
     where: _Where | None,
@@ -1299,6 +1383,68 @@ def _aggregate_mode(
     limit: int,
     sort_text: str | None,
 ) -> tuple[str, dict[str, int]]:
+    metric_labels = [_metric_label(func, column) for func, column in specs]
+    labels = ([group_by] if group_by else []) + metric_labels
+    if sort_text:
+        sort_label, descending = _parse_sort(sort_text, labels)
+    else:
+        sort_label, descending = metric_labels[0], True
+    if table.kind in ("csv", "tsv", "txt"):
+        clauses = [] if where is None else where.native_clauses()
+        if clauses is not None:
+            from . import native
+            col_idx = {c: i for i, c in enumerate(table.columns)}
+            gcol = col_idx[group_by] if group_by else -1
+            mspec = ",".join(f"{f}:{-1 if c is None else col_idx[c]}" for f, c in specs)
+            spec_lines = [f"aggregate\t{limit}\t-1\t0\t{gcol}", f"metrics\t{mspec}"]
+            spec_lines += [f"where\t{c}\t{op}\t{val}" for c, op, val in clauses]
+            fast = native.csv_query(str(table.path), table._delimiter, "\n".join(spec_lines))
+            if fast is not None:
+                scanned = int(fast["scanned"])
+                matched = int(fast["matched"])
+                texts: list[list[str]] = []
+                raw: list[list[Any]] = []
+                skipped = 0
+                for grp in fast["groups"]:
+                    gkey = grp["key"]
+                    row_texts: list[str] = [gkey or "(empty)"] if group_by else []
+                    row_raw: list[Any] = [gkey] if group_by else []
+                    for (func, col), m in zip(specs, grp["metrics"]):
+                        skipped += int(m["skipped"])
+                        cnt = int(m["count"])
+                        if func == "count" or col is None:
+                            val: Fraction | None = Fraction(cnt)
+                        elif cnt == 0:
+                            val = None
+                        elif func == "sum":
+                            val = _dec_fraction(m["sum"])
+                        elif func == "mean":
+                            total = _dec_fraction(m["sum"])
+                            val = total / cnt if total is not None else None
+                        elif func == "min":
+                            val = _dec_fraction(m["min"])
+                        elif func == "max":
+                            val = _dec_fraction(m["max"])
+                        else:
+                            vals = [_dec_fraction(p) for p in m["sample"]]
+                            val = statistics.median(vals) if vals else None
+                        row_raw.append(val)
+                        if val is None:
+                            row_texts.append("")
+                        else:
+                            approx = "≈ " if func == "median" and cnt > MEDIAN_GROUP_SAMPLE else ""
+                            row_texts.append(approx + format_math(val)[0])
+                    texts.append(row_texts)
+                    raw.append(row_raw)
+                index = labels.index(sort_label)
+                order = sorted(range(len(raw)), key=lambda i: _sort_key(raw[i][index]), reverse=descending)
+                shown = [texts[i] for i in order[:limit]]
+                direction = "desc" if descending else "asc"
+                parts = [f"{matched} rows matched; groups: {len(fast['groups'])}", f"sorted by {sort_label} {direction}"]
+                if skipped:
+                    parts.append(f"note: {skipped} non-numeric value(s) were left out of sum/mean/min/max/median")
+                parts += ["", _markdown(labels, shown)]
+                return "\n".join(parts), {"rows": scanned, "matched": matched}
     groups: dict[str, list[_Metric]] = {}
     scanned = matched = 0
     for row in table.rows():
@@ -1358,6 +1504,27 @@ def _row_mode(
     descending = False
     if sort_text:
         sort_column, descending = _parse_sort(sort_text, table.columns)
+    if table.kind in ("csv", "tsv", "txt"):
+        clauses = [] if where is None else where.native_clauses()
+        if clauses is not None:
+            from . import native
+            col_idx = {c: i for i, c in enumerate(table.columns)}
+            scol = col_idx[sort_column] if sort_column is not None else -1
+            cols_spec = ",".join(str(col_idx[c]) for c in selected)
+            spec_lines = [
+                f"rows\t{limit}\t{scol}\t{1 if descending else 0}\t-1",
+                f"cols\t{cols_spec}",
+            ]
+            spec_lines += [f"where\t{c}\t{op}\t{val}" for c, op, val in clauses]
+            fast = native.csv_query(str(table.path), table._delimiter, "\n".join(spec_lines))
+            if fast is not None:
+                scanned = int(fast["scanned"])
+                matched = int(fast["matched"])
+                kept_rows = fast["rows"]
+                how = f"sorted by {sort_column} {'desc' if descending else 'asc'}" if sort_column else "first rows in file order"
+                content = f"{matched} rows matched; showing {len(kept_rows)} ({how})\n\n"
+                content += _markdown(selected, kept_rows)
+                return content, {"rows": scanned, "matched": matched}
     kept: list[dict[str, str]] = []
     heap: list[tuple[Any, int, dict[str, str]]] = []
     scanned = matched = 0
