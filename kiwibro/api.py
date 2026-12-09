@@ -338,8 +338,10 @@ def select_model() -> Response:
     mind = _mind(svc)
     mind_usable = mind is not None and mind.usable()
     if model_id == "none" and mind_usable:  # Kiwi Mind alone, no helper model
+        from .mind import KIWIMIND
+
         svc.db.set_setting("model", model_id)
-        svc.agent.readiness.cancel_and_release()
+        svc.agent.readiness.cancel_and_release(keep={KIWIMIND}, model=KIWIMIND, preserve_current=True)
         readiness_state = _prepare_model(svc)
         return jsonify({"ok": True, "current": model_id, "readiness": readiness_state})
     ok, models, _error = svc.llm.models_status(force=True)

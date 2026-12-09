@@ -83,11 +83,11 @@ def test_select_model_defers_fallback_helper_and_cancels_on_none(env, monkeypatc
     assert requested == []
     assert cancelled == [{"kiwimind", "fake-1"}]
 
-    # Selecting "none" clears helper, cancels/releases, and prepares Kiwi Mind.
+    # Selecting "none" clears helper, releases helpers while preserving Kiwi Mind, and prepares Kiwi Mind.
     resp = env.client.post("/api/models/select", json={"id": "none"})
     assert resp.status_code == 200
     assert env.svc.settings_provider()["model"] == "none"
-    assert cancelled[-1] == ""
+    assert cancelled[-1] == {"kiwimind"}
     assert requested == [(None, None)]
 
     # When helper_leads=True, selecting a helper eagerly prepares it.
@@ -173,7 +173,7 @@ def test_engine_skips_unsupported_arch_runtime_and_preserves_adapters(tmp_path: 
     assert calls == [(r_bad.path, True, 1), (r_good.path, True, 1)]
     assert model.id not in engine._bad_adapters
     assert (r_bad.path, r_bad.version, "inkling2_loop") in engine._unsupported_arch
-    assert engine._preferred_runtime[model.id] == r_good.path
+    assert engine._preferred_runtime[(model.id, True, None)] == r_good.path
     engine._servers.clear()
 
 

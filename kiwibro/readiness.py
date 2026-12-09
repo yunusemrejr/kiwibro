@@ -136,7 +136,8 @@ class Readiness:
                 and not self._current.abort.is_set()
                 and (self._current.model, self._current.conversation_id) == wanted
             ):
-                self._pending.clear()
+                # Drop queued jobs for other models, while preserving any queued chat warm-up for this one.
+                self._pending = [job for job in self._pending if job.model in (None, model)]
                 return dict(self._status)
             if self._current is not None and (
                 (model is not None and self._current.model not in (None, model))
@@ -156,34 +157,42 @@ class Readiness:
         self._wake.set()
         return self.status()
 
-    def abort_current(self, *, keep: set[str] | None = None) -> None:
-        """Stop any running or queued background warm-up (except models in ``keep``)."""
+    def abort_current(self, *, keep: set[str] | None = None) -> _Job | None:
+        """Stop any running or queued background warm-up (except models in ``keep``). Returns the aborted job."""
+        aborted: _Job | None = None
         with self._lock:
             if keep:
-                self._pending = [job for job in self._pending if job.model in keep]
+                self._pending = [job for job in self._pending if job.model is None or job.model in keep]
                 if self._current is not None and self._current.model not in keep:
                     self._current.abort.set()
+                    aborted = self._current
             else:
                 self._pending.clear()
                 if self._current is not None:
                     self._current.abort.set()
+                    aborted = self._current
+        return aborted
 
     def cancel_and_release(
         self, *, keep: str | set[str] = "", model: str | None = None, preserve_current: bool = False
     ) -> dict[str, Any]:
         """Abort stale warm-up work and unload previously readiness-loaded models except ``keep``."""
         keep_keys = {k for k in (keep if isinstance(keep, set) else {keep}) if k}
-        self.abort_current(keep=keep_keys if preserve_current else None)
+        aborted = self.abort_current(keep=keep_keys if preserve_current else None)
+        if aborted is not None and not aborted.done.is_set():
+            aborted.done.wait(1.0)
         self._release_others(keep_keys)
         selected = model if model is not None else (keep if isinstance(keep, str) and keep else next(iter(keep_keys), None))
         with self._lock:
-            if not keep_keys or self._status.get("model") not in keep_keys:
+            if not keep_keys or (self._status.get("model") not in keep_keys and not preserve_current):
                 self._status = {"model": selected, "phase": "idle", "detail": "", "context_length": None}
             return dict(self._status)
 
     def release_all(self) -> None:
         """Unload every model this worker loaded (the engine is switching: free their RAM)."""
-        self.abort_current()
+        aborted = self.abort_current()
+        if aborted is not None and not aborted.done.is_set():
+            aborted.done.wait(1.0)
         self._release_others("")
         with self._lock:
             self._warm.clear()
@@ -332,7 +341,8 @@ class Readiness:
             return
         except LLMError as exc:
             log.info("warm-up for %s failed: %s", model, exc.message)
-            self._set(phase="error", detail=exc.message)
+            if not job.abort.is_set():
+                self._set(phase="error", detail=exc.message)
             return
         if model == KIWIMIND:  # the turn that follows keeps to the tool block and thinking switch read here
             inference.PREFIX_TRACKER.hold(model, tools, extra, self.llm.mind_server())
@@ -398,11 +408,15 @@ class Readiness:
             if job.abort.is_set():
                 break
             if self.llm.load_model(key, size, parallel=PARALLEL_SLOTS):
-                if job.abort.is_set():
+                should_unload = False
+                with self._lock:
+                    if job.abort.is_set():
+                        should_unload = True
+                    else:
+                        self._loaded.add(key)
+                if should_unload:
                     self.llm.unload_model(key)
                     return info
-                with self._lock:
-                    self._loaded.add(key)
                 break
             if callable(getattr(self.llm, "direct_on", None)) and not self.llm.direct_on():
                 break  # an attached server loads what it was started with

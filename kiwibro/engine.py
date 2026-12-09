@@ -906,7 +906,7 @@ class DirectEngine:
         self._starting: dict[str, threading.Event] = {}
         self._unavailable_gpu: set[str] = set()
         self._unsupported_arch: set[tuple[str, str, str]] = set()  # (runtime.path, version, arch) known unsupported
-        self._preferred_runtime: dict[str, str] = {}  # model.id -> last runtime.path that loaded it
+        self._preferred_runtime: dict[tuple[str, bool, str | None], str] = {}  # (model.id, gpu, custom) -> runtime.path
         self._flags: dict[str, frozenset[str]] = {}
         self._lock = threading.RLock()
         self._last_error: str | None = None
@@ -1196,7 +1196,8 @@ class DirectEngine:
         if not runtimes:
             raise EngineError(NO_RUNTIME)
         arch = (model.arch or "").lower()
-        preferred = self._preferred_runtime.get(model.id)
+        pref_key = (model.id, self._gpu_on(), self._custom_runtime())
+        preferred = self._preferred_runtime.get(pref_key)
         if preferred:
             runtimes = sorted(runtimes, key=lambda r: 0 if r.path == preferred else 1)
         if arch:
@@ -1210,6 +1211,13 @@ class DirectEngine:
         last: EngineError | None = None
         draft_failed = False
         loras = self.adapters_for(model)
+
+        def drop_adapters() -> tuple[Any, ...]:
+            log.warning("direct engine: %s did not start with its adapters (%s); starting without them",
+                        model.id, ", ".join(a.name for a in loras))
+            self._bad_adapters.add(model.id)
+            return ()
+
         skipped_runtimes: set[str] = set()
         abort_start = False
         for runtime in candidates:
@@ -1236,20 +1244,14 @@ class DirectEngine:
                         break
                     if loras and speculative:
                         # Retry once on the same runtime without adapters before blaming speculation.
-                        log.warning("direct engine: %s did not start with its adapters (%s); starting without them",
-                                    model.id, ", ".join(a.name for a in loras))
-                        self._bad_adapters.add(model.id)
-                        loras = ()
+                        loras = drop_adapters()
                         continue
                     spec_idx += 1
                     continue
                 except EngineError as exc:
                     last = exc
                     if loras and model.id in self._managed:
-                        log.warning("direct engine: %s did not start with its adapters (%s); starting without them",
-                                    model.id, ", ".join(a.name for a in loras))
-                        self._bad_adapters.add(model.id)
-                        loras = ()
+                        loras = drop_adapters()
                         continue  # optional managed adapter: retry the verified trunk alone
                     abort_start = True
                     break
@@ -1257,7 +1259,7 @@ class DirectEngine:
                     server.draft = model.draft_status(reason="llama.cpp could not start with the native draft.")
                 with self._lock:
                     self._servers[model.id] = server
-                    self._preferred_runtime[model.id] = runtime.path
+                    self._preferred_runtime[pref_key] = runtime.path
                 self._last_error = None
                 return server
         self._last_error = str(last)
