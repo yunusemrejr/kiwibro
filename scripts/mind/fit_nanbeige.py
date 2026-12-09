@@ -231,6 +231,9 @@ def generate_all(model, tok, prompts, probes, args):
         chunk = order[start:start + args.batch]
         inputs = tok([prompts[i] for i in chunk], return_tensors='pt', add_special_tokens=False,
                      padding=len(chunk) > 1).to('cuda')
+        inputs.pop('token_type_ids', None)  # the tokenizer adds them; Nanbeige's generate refuses them
+        if len(chunk) == 1:  # the looped attention builds its own causal mask; a passed one has half its width
+            inputs.pop('attention_mask', None)
         with torch.inference_mode():
             out = model.generate(**inputs, do_sample=False, max_new_tokens=args.max_new_tokens, pad_token_id=pad)
         width = inputs['input_ids'].shape[1]
@@ -243,34 +246,67 @@ def generate_all(model, tok, prompts, probes, args):
         yield (row, *done[i])
 
 
+def server_replies(prompts, probes, args, scale):
+    """The same replies from a llama-server started with --lora <adapter.gguf> --lora-init-without-apply: the
+    runtime Kiwibro ships, with the adapter switched per request. Nanbeige's own HF modelling code cannot
+    generate with the current transformers cache, so this is the path that scores it."""
+    import urllib.error
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(prompt):
+        body = dict(prompt=prompt, n_predict=args.max_new_tokens, temperature=0, top_k=1, stop=[END],
+                    cache_prompt=True, lora=[dict(id=0, scale=scale)])
+        request = urllib.request.Request(args.server.rstrip('/') + '/completion', json.dumps(body).encode(),
+                                         {'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(request, timeout=900) as response:
+                out = json.load(response)
+        except urllib.error.HTTPError as error:  # e.g. a picture probe longer than a slot: a failure, not a crash
+            print(f'refused: {error.read()[:200]!r}', flush=True)
+            return '', False
+        return out['content'].split(END, 1)[0], not out.get('stopped_limit', False)
+
+    with ThreadPoolExecutor(args.parallel) as pool:
+        for row, (text, stopped) in zip(probes, pool.map(one, prompts)):
+            yield row, text, stopped
+
+
 def evaluate(args):
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForCausalLM
     from scripts.mind.agent_corpus import score
     raw = args.probes.read_bytes()
     probes = [json.loads(line) for line in raw.splitlines() if line.strip()]
     if not probes or len({row['id'] for row in probes}) != len(probes):
         raise ValueError('Expected nonempty probes with unique IDs')
+    if args.per_family:
+        seen = Counter()
+        probes = [row for row in probes if (seen.update([row['family']]) or seen[row['family']] <= args.per_family)]
     if args.limit:
         probes = probes[:args.limit]
     if args.output.exists():
         raise FileExistsError(args.output)
     tok = tokenizer_for(args.base)
-    model = AutoModelForCausalLM.from_pretrained(args.base, trust_remote_code=True, torch_dtype=torch.bfloat16, device_map='cuda')
-    model = PeftModel.from_pretrained(model, str(args.adapter))
-    model.eval()
-    report = {'probes_sha256': hashlib.sha256(raw).hexdigest(), 'tool_format': args.tool_format, 'results': {}}
+    model = None
+    if not args.server:
+        import torch
+        from peft import PeftModel
+        from transformers import AutoModelForCausalLM
+        model = AutoModelForCausalLM.from_pretrained(args.base, trust_remote_code=True, torch_dtype=torch.bfloat16, device_map='cuda')
+        model = PeftModel.from_pretrained(model, str(args.adapter))
+        model.eval()
+    report = {'probes_sha256': hashlib.sha256(raw).hexdigest(), 'tool_format': args.tool_format,
+              'scale': args.scale if args.server else 1.0, 'results': {}}
     prompts = [tok.apply_chat_template(messages(row), tokenize=False, tools=row.get('tools') or None,
                                        add_generation_prompt=True, enable_thinking=False, preserve_thinking=False,
                                        tool_call_format=args.tool_format) for row in probes]
     for label in ('base', 'lora'):
-        if label == 'base':
-            model.disable_adapter_layers()
+        if args.server:
+            replies = server_replies(prompts, probes, args, 0.0 if label == 'base' else args.scale)
         else:
-            model.enable_adapter_layers()
+            (model.disable_adapter_layers if label == 'base' else model.enable_adapter_layers)()
+            replies = generate_all(model, tok, prompts, probes, args)
         totals, records = defaultdict(Counter), []
-        for i, (row, text, stopped) in enumerate(generate_all(model, tok, prompts, probes, args), 1):
+        for i, (row, text, stopped) in enumerate(replies, 1):
             actual = parse_response(text, args.tool_format)
             passed = bool(stopped and score(row['expected'], actual))
             counter = totals[row['family']]
@@ -306,6 +342,10 @@ def main():
     ev.add_argument('--max-new-tokens', type=int, default=1600)
     ev.add_argument('--batch', type=int, default=1)
     ev.add_argument('--limit', type=int, default=0)
+    ev.add_argument('--per-family', type=int, default=0)
+    ev.add_argument('--server', help='score through this llama-server instead of transformers')
+    ev.add_argument('--parallel', type=int, default=4, help='requests in flight with --server')
+    ev.add_argument('--scale', type=float, default=1.0, help='adapter strength with --server')
     for command in (train, ev):
         command.add_argument('--base', default=BASE)
         command.add_argument('--tool-format', choices=('xml', 'json'), default='json')
@@ -315,8 +355,8 @@ def main():
             parser.error('accum and max-tokens must be positive')
         fit(args)
     else:
-        if args.max_new_tokens < 1 or args.batch < 1:
-            parser.error('max-new-tokens must be positive')
+        if args.max_new_tokens < 1 or args.batch < 1 or args.parallel < 1:
+            parser.error('max-new-tokens, batch and parallel must be positive')
         evaluate(args)
 
 
