@@ -336,13 +336,27 @@ def select_model() -> Response:
         raise ApiError("bad_request", "id is required", 400)
     model_id = model_id.strip()
     mind = _mind(svc)
-    if model_id == "none" and mind is not None and mind.usable():  # Kiwi Mind alone, no helper model
+    mind_usable = mind is not None and mind.usable()
+    if model_id == "none" and mind_usable:  # Kiwi Mind alone, no helper model
         svc.db.set_setting("model", model_id)
-        return jsonify({"ok": True, "current": model_id, "readiness": svc.agent.readiness.status()})
+        svc.agent.readiness.cancel_and_release()
+        readiness_state = _prepare_model(svc)
+        return jsonify({"ok": True, "current": model_id, "readiness": readiness_state})
     ok, models, _error = svc.llm.models_status(force=True)
-    if ok and model_id not in {model["id"] for model in models}:
+    matched = next((model for model in models if model["id"] == model_id), None) if ok else None
+    if ok and matched is None:
         raise ApiError("unknown_model", f"Unknown model: {model_id}", 400)
     svc.db.set_setting("model", model_id)
+    if mind_usable and not svc.settings_provider().get("helper_leads"):
+        # Kiwi Mind leads the chat: keep Kiwi Mind's readiness intact and keep the
+        # fallback helper on-demand so picking one does not stall the GPU until needed.
+        from .mind import KIWIMIND
+
+        keep = {KIWIMIND, model_id}
+        if matched and matched.get("key"):
+            keep.add(str(matched["key"]))
+        readiness_state = svc.agent.readiness.cancel_and_release(keep=keep, model=model_id, preserve_current=True)
+        return jsonify({"ok": True, "current": model_id, "readiness": readiness_state})
     return jsonify({"ok": True, "current": model_id, "readiness": _prepare_model(svc, model_id)})
 
 

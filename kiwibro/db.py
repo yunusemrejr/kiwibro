@@ -239,9 +239,22 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE conversations ADD COLUMN safe_copy TEXT")
 
 
+def _migrate_v11(conn: sqlite3.Connection) -> None:
+    """Schema v11: composite indexes for hot conversation list and usage queries."""
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_conversations_pinned_updated "
+        "ON conversations(pinned DESC, updated_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_usage_conversation_created "
+        "ON usage(conversation_id, created_at)"
+    )
+
+
 _MIGRATIONS: list[tuple[int, Any]] = [
     (1, _SCHEMA_V1), (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5),
     (6, _migrate_v6), (7, _migrate_v7), (8, _migrate_v8), (9, _migrate_v9), (10, _migrate_v10),
+    (11, _migrate_v11),
 ]
 
 MEMORY_ORIGINS = ("you", "chat", "learned")
@@ -324,7 +337,8 @@ class Database:
         conn = conns.get(self.path)
         if conn is not None:
             try:
-                conn.execute("SELECT 1")
+                # O(1) C-level check that the handle is still open: total_changes raises ProgrammingError when closed.
+                _ = conn.total_changes
                 return conn
             except sqlite3.Error:
                 conns.pop(self.path, None)
@@ -332,6 +346,8 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
         conns[self.path] = conn
         return conn
 

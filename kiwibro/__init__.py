@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -123,18 +124,22 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
     except OSError:
         log.warning("could not create default workspace %s", defaults["workspace"])
 
+    _settings_lock = threading.Lock()
     _settings_cache: dict[str, Any] = {"version": -1, "value": None}
 
     def settings_provider() -> dict[str, Any]:
         # Settings are read many times per turn (agent, context, memory, llm,
         # tools) but written rarely; serve from cache keyed by the DB write
         # version so reads never go stale.
-        version = db.settings_version
-        cached = _settings_cache["value"]
-        if cached is None or _settings_cache["version"] != version:
-            cached = db.get_settings(defaults)
-            _settings_cache["value"] = cached
-            _settings_cache["version"] = db.settings_version
+        with _settings_lock:
+            version = db.settings_version
+            cached = _settings_cache["value"]
+            if cached is None or _settings_cache["version"] != version:
+                # Stamp with the version captured BEFORE reading so a concurrent
+                # write that lands during get_settings() invalidates on next read.
+                cached = db.get_settings(defaults)
+                _settings_cache["value"] = cached
+                _settings_cache["version"] = version
         value = {**cached, "permissions": dict(cached.get("permissions") or {})}
         if forced_workspace:  # a stored "temp" must not move the chats of a test rig out of its folder
             value["workspace_mode"] = "folder"
@@ -181,6 +186,7 @@ def create_app(config_overrides: dict[str, Any] | None = None) -> Flask:
     presence = Presence(
         busy=lambda: agent.active_turns() > 0 or bool(getattr(agent, "_extracting", None)),
         stop_idle=llm.stop_idle,
+        on_gone=agent.readiness.abort_current,
     )
     if not app.config.get("TESTING"):
         presence.start()

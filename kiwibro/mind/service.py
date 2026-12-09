@@ -410,10 +410,12 @@ class Mind:
                 if model.pack_adapters:
                     adapter = model.pack_adapters[0]
                     details["task_adapter"] = {"tasks": list(adapter.tasks), "scale": adapter.scale}
+            helper = self.helper()
             return {**pack, **status, **details, "active": "candidate" if status["usable"] else None,
                     "node": None, "rss_bytes": _rss(status["pid"]) if status["pid"] else None,
                     "download_bytes": NATIVE_RELEASE_BYTES if self.candidate_pack.base_url == HF_URL else None,
-                    "helper": None, "download": self.candidate_pack.download_state(),
+                    "helper": {"id": helper["id"], "name": helper.get("name") or helper["id"]} if helper else None,
+                    "download": self.candidate_pack.download_state(),
                     "memory_expert": {**self.memory_pack.describe(), **self.memory_expert.describe(),
                                       "download": self.memory_pack.download_state()}}
         why = self.primary_reason()  # builds the parts for a pack that was put in place by hand

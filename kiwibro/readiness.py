@@ -77,12 +77,22 @@ def load_sizes(max_context: int) -> list[int]:
     return list(dict.fromkeys(sizes))
 
 
+_UNSET = object()
+
+
+def _tools_sig(tools: Any) -> str:
+    encoded = json.dumps(tools or [], sort_keys=True, ensure_ascii=False)
+    return hashlib.blake2b(encoded.encode("utf-8"), digest_size=8).hexdigest()
+
+
 @dataclass
 class _Job:
     model: str | None
     conversation_id: str | None
     abort: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
+    tools_sig: str | None = None
+    waiting_tools_sig: str | None = None
 
 
 class Readiness:
@@ -121,18 +131,59 @@ class Readiness:
             return self.status()
         with self._lock:
             wanted = (model, conversation_id)
-            if self._current and (self._current.model, self._current.conversation_id) == wanted:
+            if (
+                self._current
+                and not self._current.abort.is_set()
+                and (self._current.model, self._current.conversation_id) == wanted
+            ):
+                self._pending.clear()
                 return dict(self._status)
-            if not any((job.model, job.conversation_id) == wanted for job in self._pending):
+            if self._current is not None and (
+                (model is not None and self._current.model not in (None, model))
+                or (conversation_id is not None and self._current.conversation_id not in (None, conversation_id))
+            ):
+                # User switched model or chat: abort stale warm-up immediately instead of
+                # waiting minutes for it to finish before starting the new selection.
+                self._current.abort.set()
+            if model is not None:
+                self._pending = [job for job in self._pending if job.model == model and job.conversation_id is None][-1:]
+            elif not any((job.model, job.conversation_id) == wanted for job in self._pending):
                 # Newest request first; the base prefix (no chat) is shared by every chat.
                 self._pending = [job for job in self._pending if job.conversation_id is None][-1:]
+            if not any((job.model, job.conversation_id) == wanted for job in self._pending):
                 self._pending.append(_Job(model, conversation_id))
             self._start_locked()
         self._wake.set()
         return self.status()
 
+    def abort_current(self, *, keep: set[str] | None = None) -> None:
+        """Stop any running or queued background warm-up (except models in ``keep``)."""
+        with self._lock:
+            if keep:
+                self._pending = [job for job in self._pending if job.model in keep]
+                if self._current is not None and self._current.model not in keep:
+                    self._current.abort.set()
+            else:
+                self._pending.clear()
+                if self._current is not None:
+                    self._current.abort.set()
+
+    def cancel_and_release(
+        self, *, keep: str | set[str] = "", model: str | None = None, preserve_current: bool = False
+    ) -> dict[str, Any]:
+        """Abort stale warm-up work and unload previously readiness-loaded models except ``keep``."""
+        keep_keys = {k for k in (keep if isinstance(keep, set) else {keep}) if k}
+        self.abort_current(keep=keep_keys if preserve_current else None)
+        self._release_others(keep_keys)
+        selected = model if model is not None else (keep if isinstance(keep, str) and keep else next(iter(keep_keys), None))
+        with self._lock:
+            if not keep_keys or self._status.get("model") not in keep_keys:
+                self._status = {"model": selected, "phase": "idle", "detail": "", "context_length": None}
+            return dict(self._status)
+
     def release_all(self) -> None:
         """Unload every model this worker loaded (the engine is switching: free their RAM)."""
+        self.abort_current()
         self._release_others("")
         with self._lock:
             self._warm.clear()
@@ -149,6 +200,7 @@ class Readiness:
         *,
         abort: threading.Event | None = None,
         on_wait: Callable[[], None] | None = None,
+        tools: Any = _UNSET,
     ) -> None:
         """Called by a turn before its first request: share the job's work or stop it."""
         with self._lock:
@@ -157,9 +209,19 @@ class Readiness:
         if job is None:
             return
         same_model = job.model in (None, model)
-        if not same_model or job.conversation_id not in (None, conversation_id):
-            job.abort.set()  # another chat or model: never compete with a live reply
+        turn_tools_sig = _tools_sig(tools) if tools is not _UNSET else None
+        tools_mismatch = (
+            turn_tools_sig is not None and job.tools_sig is not None and turn_tools_sig != job.tools_sig
+        )
+        if not same_model or job.conversation_id not in (None, conversation_id) or tools_mismatch:
+            job.abort.set()  # another chat, model, or mismatched tool schema: never block a live reply
             return
+        if turn_tools_sig is not None:
+            job.waiting_tools_sig = turn_tools_sig
+            # Re-check in case _run() set tools_sig concurrently while we were registering.
+            if job.tools_sig is not None and job.tools_sig != turn_tools_sig:
+                job.abort.set()
+                return
         if not job.done.is_set() and on_wait is not None:
             on_wait()
         while not job.done.wait(0.25):
@@ -206,8 +268,12 @@ class Readiness:
             self._set(model=job.model, phase="error", detail=exc.message, context_length=None)
             return
         job.model = model
+        if job.abort.is_set():
+            return
         own = model == KIWIMIND  # Kiwi Mind uses its pack's context and serving options.
         info = self.llm.model_info(model) if own else self._info(model, force=True)
+        if job.abort.is_set():
+            return
         if info is None:
             self._set(model=model, phase="error", detail=f"{model} is not installed.")
             return
@@ -244,6 +310,12 @@ class Readiness:
         if warmed and info.get("state") == "loaded":
             self._set(model=model, phase="ready", detail="", context_length=context)
             return
+        job.tools_sig = _tools_sig(tools)
+        if job.waiting_tools_sig is not None and job.waiting_tools_sig != job.tools_sig:
+            # A live turn waited for model load with different tools: yield immediately instead of
+            # warming a prefix the turn cannot reuse.
+            self._set(phase="ready", detail="", context_length=context)
+            return
         self._set(model=model, phase="warming", detail="Reading the conversation" if job.conversation_id
                   else "Getting ready", context_length=context)
         reuse = inference.PREFIX_TRACKER.observe(model, messages, tools, extra)
@@ -254,7 +326,9 @@ class Readiness:
             bind_turn(job.conversation_id)  # Kiwi Mind: warm this chat's own cache slot
             self.llm.prefill(model=model, messages=messages, tools=tools, extra=extra or None, abort=job.abort)
         except TurnAborted:
-            self._set(phase="ready", detail="")
+            with self._lock:
+                if self._status.get("model") in (None, model):
+                    self._status.update(phase="ready", detail="")
             return
         except LLMError as exc:
             log.info("warm-up for %s failed: %s", model, exc.message)
@@ -279,16 +353,20 @@ class Readiness:
                  reuse.get("prompt_tokens_est"), elapsed_ms / 1000)
         self._set(phase="ready", detail="", context_length=context)
 
-    def _release_others(self, key: str) -> None:
+    def _release_others(self, keep: str | set[str]) -> None:
         """Unload the models this worker loaded for an earlier selection: each holds
         gigabytes of RAM, and a CPU laptop with two 4B models resident swaps. Models the
         user loaded in the server, and helpers leased by routing, are never touched; jobs
         only run while no reply streams, so none of these is in use."""
+        keep_keys = {k for k in (keep if isinstance(keep, set) else {keep}) if k}
         with self._lock:
-            stale, self._loaded = self._loaded - {key}, self._loaded & {key}
+            stale = list(self._loaded - keep_keys)
+        label = next(iter(keep_keys), "")
         for model in stale:
             if self.llm.unload_model(model):
-                log.info("unloaded %s: %s is the selected model now", model, key)
+                with self._lock:
+                    self._loaded.discard(model)
+                log.info("unloaded %s: %s is the selected model now", model, label)
 
     def _info(self, model: str, *, force: bool = False) -> dict[str, Any] | None:
         try:
@@ -314,10 +392,15 @@ class Readiness:
         self._set(model=model, phase="loading", detail="Loading the model", context_length=None)
         key = str(info.get("key") or model)
         self._release_others(key)  # first: two models resident at once may not fit in memory
+        if job.abort.is_set():
+            return info
         for size in load_sizes(max_context):
             if job.abort.is_set():
                 break
             if self.llm.load_model(key, size, parallel=PARALLEL_SLOTS):
+                if job.abort.is_set():
+                    self.llm.unload_model(key)
+                    return info
                 with self._lock:
                     self._loaded.add(key)
                 break

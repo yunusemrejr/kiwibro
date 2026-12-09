@@ -312,7 +312,9 @@ export function createModelsView({ dialog, api, getState, actions }) {
   /* ---------- Shared small parts ----------------------------------------- */
 
   function currentModel() {
-    return getState().currentModel || "";
+    const appState = getState();
+    if (appState.mind?.usable && "helper" in appState.mind) return appState.mind.helper?.id || NO_HELPER;
+    return appState.currentModel || "";
   }
 
   function isStreaming() {
@@ -1397,7 +1399,7 @@ export function createModelsView({ dialog, api, getState, actions }) {
   }
 
   async function tick() {
-    if (ticking || !state.library) return;
+    if (ticking || !state.library || document.hidden) return;
     ticking = true;
     const session = state.session;
     try {

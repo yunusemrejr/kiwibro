@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import http.cookiejar
 import json
 import logging
 import os
@@ -92,15 +93,29 @@ class EngineError(Exception):
     """A calm, user-facing reason the engine cannot serve a request."""
 
 
+_LOOPBACK_LOCAL = threading.local()
+
+
+def _loopback_session() -> requests.Session:
+    """Thread-local HTTP session with keep-alive pooling and no cookie jar for loopback llama-server traffic."""
+    session = getattr(_LOOPBACK_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.trust_env = False
+        session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=16)
+        session.mount("http://", adapter)
+        _LOOPBACK_LOCAL.session = session
+    return session
+
+
 def loopback_request(method: str, url: str, **kwargs: Any) -> requests.Response:
     """Talk to a managed model directly, independent of external proxy and auth settings."""
     destination = urlsplit(url)
     if (destination.scheme != "http" or destination.hostname not in ("127.0.0.1", "::1")
             or destination.username is not None):
         raise requests.exceptions.InvalidURL("The managed model must use a literal loopback address.")
-    with requests.Session() as session:
-        session.trust_env = False
-        return session.request(method, url, allow_redirects=False, **kwargs)
+    return _loopback_session().request(method, url, allow_redirects=False, **kwargs)
 
 
 NO_RUNTIME = "Kiwibro's engine is not installed yet. Open Models and choose Install engine."
@@ -890,6 +905,8 @@ class DirectEngine:
         self._servers: dict[str, Server] = {}
         self._starting: dict[str, threading.Event] = {}
         self._unavailable_gpu: set[str] = set()
+        self._unsupported_arch: set[tuple[str, str, str]] = set()  # (runtime.path, version, arch) known unsupported
+        self._preferred_runtime: dict[str, str] = {}  # model.id -> last runtime.path that loaded it
         self._flags: dict[str, frozenset[str]] = {}
         self._lock = threading.RLock()
         self._last_error: str | None = None
@@ -1178,38 +1195,71 @@ class DirectEngine:
         runtimes = self._runtimes()
         if not runtimes:
             raise EngineError(NO_RUNTIME)
+        arch = (model.arch or "").lower()
+        preferred = self._preferred_runtime.get(model.id)
+        if preferred:
+            runtimes = sorted(runtimes, key=lambda r: 0 if r.path == preferred else 1)
+        if arch:
+            runtimes = [r for r in runtimes if (r.path, r.version, arch) not in self._unsupported_arch]
+            if not runtimes:
+                err = EngineError(f"No installed llama.cpp build supports {model.id} ({arch}).")
+                self._last_error = str(err)
+                raise err
+        candidates = runtimes[:RUNTIME_TRIES]
         self._make_room(model)
         last: EngineError | None = None
         draft_failed = False
-        attempts = [(runtime, spec) for runtime in runtimes[:RUNTIME_TRIES] for spec in (True, False)]
         loras = self.adapters_for(model)
-        if loras:  # an adapter that does not fit must never keep the model from starting
-            attempts.insert(1, (attempts[0][0], attempts[0][1]))
-        for index, (runtime, speculative) in enumerate(attempts):
-            if index == 1 and loras:
-                log.warning("direct engine: %s did not start with its adapters (%s); starting without them",
-                            model.id, ", ".join(a.name for a in loras))
-                self._bad_adapters.add(model.id)
-                loras = ()
-            try:
-                server = self._launch(runtime, model, context_length, parallel, speculative, loras)
-            except _Crashed as exc:  # e.g. an older engine that lacks this architecture
-                log.info("direct engine: %s could not run %s%s: %s", runtime.label, model.id,
-                         "" if speculative else " (no speculative decoding)", exc)
-                last = exc
-                draft_failed |= isinstance(exc, _PackDraftCrashed)
-                continue
-            except EngineError as exc:
-                last = exc
-                if loras and model.id in self._managed:
-                    continue  # optional managed adapter: retry the verified trunk alone
+        skipped_runtimes: set[str] = set()
+        abort_start = False
+        for runtime in candidates:
+            if abort_start:
                 break
-            if draft_failed and server.draft and not server.draft["active"]:
-                server.draft = model.draft_status(reason="llama.cpp could not start with the native draft.")
-            with self._lock:
-                self._servers[model.id] = server
-            self._last_error = None
-            return server
+            if runtime.path in skipped_runtimes:
+                continue
+            spec_modes = (True, False)
+            spec_idx = 0
+            while spec_idx < len(spec_modes):
+                speculative = spec_modes[spec_idx]
+                try:
+                    server = self._launch(runtime, model, context_length, parallel, speculative, loras)
+                except _Crashed as exc:  # e.g. an older engine that lacks this architecture
+                    log.info("direct engine: %s could not run %s%s: %s", runtime.label, model.id,
+                             "" if speculative else " (no speculative decoding)", exc)
+                    last = exc
+                    draft_failed |= isinstance(exc, _PackDraftCrashed)
+                    if "unknown model architecture" in str(exc).lower():
+                        # This binary cannot parse the architecture regardless of flags/adapters.
+                        if arch:
+                            self._unsupported_arch.add((runtime.path, runtime.version, arch))
+                        skipped_runtimes.add(runtime.path)
+                        break
+                    if loras and speculative:
+                        # Retry once on the same runtime without adapters before blaming speculation.
+                        log.warning("direct engine: %s did not start with its adapters (%s); starting without them",
+                                    model.id, ", ".join(a.name for a in loras))
+                        self._bad_adapters.add(model.id)
+                        loras = ()
+                        continue
+                    spec_idx += 1
+                    continue
+                except EngineError as exc:
+                    last = exc
+                    if loras and model.id in self._managed:
+                        log.warning("direct engine: %s did not start with its adapters (%s); starting without them",
+                                    model.id, ", ".join(a.name for a in loras))
+                        self._bad_adapters.add(model.id)
+                        loras = ()
+                        continue  # optional managed adapter: retry the verified trunk alone
+                    abort_start = True
+                    break
+                if draft_failed and server.draft and not server.draft["active"]:
+                    server.draft = model.draft_status(reason="llama.cpp could not start with the native draft.")
+                with self._lock:
+                    self._servers[model.id] = server
+                    self._preferred_runtime[model.id] = runtime.path
+                self._last_error = None
+                return server
         self._last_error = str(last)
         raise last or EngineError(f"Could not start {model.id}.")
 
@@ -1285,6 +1335,7 @@ class DirectEngine:
     def _wait_ready(self, server: Server) -> None:
         deadline = time.monotonic() + START_TIMEOUT_S
         headers = {"Authorization": f"Bearer {self.api_key}"}
+        delay = 0.05
         while time.monotonic() < deadline:
             if not server.alive():
                 raise _Crashed(f"llama.cpp stopped while loading {server.model.id}: {self._log_tail(server)}")
@@ -1294,7 +1345,9 @@ class DirectEngine:
                     return
             except requests.RequestException:
                 pass
-            time.sleep(0.25)
+            time.sleep(delay)
+            if delay < 0.15:
+                delay = min(0.15, delay + 0.025)
         raise EngineError(f"llama.cpp did not finish loading {server.model.id} in time.")
 
     @staticmethod
@@ -1303,8 +1356,14 @@ class DirectEngine:
             lines = Path(server.log_path).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             return "no log"
-        errors = [line for line in lines[-80:] if re.search(r"\b(error|failed|unknown|invalid)\b", line, re.I)]
-        return (errors[-1] if errors else (lines[-1] if lines else "no output")).strip()[:300]
+        tail = lines[-80:]
+        for line in reversed(tail):
+            if "unknown model architecture" in line.lower():
+                return line.strip()[:300]
+        errors = [line for line in tail if re.search(r"\b(error|failed|unknown|invalid)\b", line, re.I)]
+        specific = [line for line in errors if "exiting due to model loading error" not in line.lower()]
+        chosen = specific[-1] if specific else (errors[-1] if errors else (lines[-1] if lines else "no output"))
+        return chosen.strip()[:300]
 
     def load(self, model_id: str, context_length: int | None = None, parallel: int | None = None) -> bool:
         try:
@@ -1364,17 +1423,27 @@ class DirectEngine:
         if server.alive():
             server.process.terminate()
             try:
-                server.process.wait(10)
+                server.process.wait(3)
             except subprocess.TimeoutExpired:
                 server.process.kill()
-                server.process.wait(5)
+                server.process.wait(2)
         self._remove_pid(server)
 
     def shutdown(self) -> None:
         with self._lock:
-            ids = list(self._servers)
-        for model_id in ids:
-            self._stop(model_id)
+            servers = list(self._servers.values())
+            self._servers.clear()
+        for server in servers:
+            if server.alive():
+                server.process.terminate()
+        for server in servers:
+            if server.alive():
+                try:
+                    server.process.wait(3)
+                except subprocess.TimeoutExpired:
+                    server.process.kill()
+                    server.process.wait(2)
+            self._remove_pid(server)
 
     # --- bookkeeping ---
 
@@ -1397,7 +1466,9 @@ class DirectEngine:
         folder = self._run_dir()
         if folder:
             try:
-                (folder / f"{server.process.pid}.pid").write_text(server.runtime.path, encoding="utf-8")
+                (folder / f"{server.process.pid}.pid").write_text(
+                    f"{server.runtime.path}\n{server.port}\n", encoding="utf-8",
+                )
             except OSError:
                 pass
 
@@ -1414,9 +1485,11 @@ class DirectEngine:
         for pidfile in folder.glob("*.pid"):
             try:
                 pid = int(pidfile.stem)
-                exe = pidfile.read_text(encoding="utf-8").strip()
-                cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-                if cmdline and cmdline[0].decode(errors="replace") == exe:
+                parts = pidfile.read_text(encoding="utf-8").splitlines()
+                exe = parts[0].strip() if parts else ""
+                port = parts[1].strip() if len(parts) > 1 else ""
+                cmdline = [arg.decode(errors="replace") for arg in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if arg]
+                if cmdline and cmdline[0] == exe and (not port or port in cmdline):
                     os.kill(pid, signal.SIGTERM)
                     log.info("stopped a llama.cpp server (pid %d) left by an earlier run", pid)
             except (OSError, ValueError):

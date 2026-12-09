@@ -204,6 +204,10 @@ export function closePopover({ restoreFocus = true } = {}) {
   popover.cleanup(restoreFocus);
 }
 
+export function repositionPopover() {
+  activePopover?.position?.();
+}
+
 /**
  * Anchor a single floating panel to an element. Handles outside clicks,
  * Escape, Tab trapping, focus restore and viewport clamping.
@@ -214,6 +218,7 @@ export function openPopover({
   align = "center",
   gap = 6,
   label = "",
+  id = "",
   onClose = null,
   autoFocus = true,
 }) {
@@ -221,36 +226,49 @@ export function openPopover({
   const layer = document.getElementById("popover-layer");
   if (!layer || !anchor) return null;
 
-  const popover = el("div", { class: "popover", role: "dialog", "aria-label": label });
+  const attrs = { class: "popover", role: "dialog", "aria-label": label };
+  if (id) attrs.id = id;
+  const popover = el("div", attrs);
   popover.append(content);
   layer.append(popover);
   layer.style.pointerEvents = "none";
 
-  const anchorRect = anchor.getBoundingClientRect();
-  const rect = popover.getBoundingClientRect();
-  const margin = 8;
-  let left;
-  if (align === "start") left = anchorRect.left;
-  else if (align === "end") left = anchorRect.right - rect.width;
-  else left = anchorRect.left + anchorRect.width / 2 - rect.width / 2;
-  left = clamp(left, margin, window.innerWidth - rect.width - margin);
-
-  let top = anchorRect.bottom + gap;
-  let origin = "top center";
-  if (top + rect.height > window.innerHeight - margin) {
-    const above = anchorRect.top - gap - rect.height;
-    if (above > margin) {
-      top = above;
+  const position = () => {
+    popover.style.maxHeight = "";
+    popover.style.overflowY = "";
+    const anchorRect = anchor.getBoundingClientRect();
+    const margin = 8;
+    const spaceBelow = Math.max(0, window.innerHeight - anchorRect.bottom - gap - margin);
+    const spaceAbove = Math.max(0, anchorRect.top - gap - margin);
+    const natural = popover.getBoundingClientRect();
+    let top = anchorRect.bottom + gap;
+    let origin = "top center";
+    let availHeight = spaceBelow;
+    if (natural.height > spaceBelow && spaceAbove > spaceBelow) {
+      availHeight = spaceAbove;
+      const clampedHeight = Math.min(natural.height, Math.max(160, spaceAbove));
+      top = Math.max(margin, anchorRect.top - gap - clampedHeight);
       origin = "bottom center";
-    } else {
-      top = Math.max(margin, window.innerHeight - rect.height - margin);
+    } else if (top + natural.height > window.innerHeight - margin) {
+      availHeight = Math.max(spaceBelow, window.innerHeight - margin * 2);
+      top = Math.max(margin, Math.min(top, window.innerHeight - Math.min(natural.height, availHeight) - margin));
     }
-  }
-
-  popover.style.left = `${Math.round(left)}px`;
-  popover.style.top = `${Math.round(top)}px`;
-  popover.style.setProperty("--pop-origin", origin);
-  popover.style.transformOrigin = origin;
+    if (availHeight > 0 && natural.height > availHeight) {
+      popover.style.maxHeight = `${Math.max(160, Math.floor(availHeight))}px`;
+      popover.style.overflowY = "auto";
+    }
+    const rect = popover.getBoundingClientRect();
+    let left;
+    if (align === "start") left = anchorRect.left;
+    else if (align === "end") left = anchorRect.right - rect.width;
+    else left = anchorRect.left + anchorRect.width / 2 - rect.width / 2;
+    left = clamp(left, margin, Math.max(margin, window.innerWidth - rect.width - margin));
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+    popover.style.setProperty("--pop-origin", origin);
+    popover.style.transformOrigin = origin;
+  };
+  position();
 
   const previouslyFocused = document.activeElement;
   if (autoFocus) {
@@ -316,6 +334,7 @@ export function openPopover({
 
   activePopover = {
     element: popover,
+    position,
     cleanup(restoreFocus) {
       popover.remove();
       document.removeEventListener("pointerdown", onPointerDown, true);

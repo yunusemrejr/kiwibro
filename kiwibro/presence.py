@@ -27,6 +27,7 @@ class Presence:
         *,
         busy: Callable[[], bool],
         stop_idle: Callable[[float], int],
+        on_gone: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         close_grace_s: float = CLOSE_GRACE_S,
         stale_s: float = STALE_S,
@@ -34,6 +35,7 @@ class Presence:
     ) -> None:
         self._busy = busy
         self._stop_idle = stop_idle
+        self._on_gone = on_gone
         self._clock = clock
         self._close_grace_s = close_grace_s
         self._stale_s = stale_s
@@ -68,6 +70,8 @@ class Presence:
         """Stop idle model servers when no window is open and nothing is running. Servers stopped."""
         if not self.gone() or self._busy():
             return 0
+        if self._on_gone is not None:
+            self._on_gone()
         stopped = self._stop_idle(self._idle_s)
         if stopped:
             log.info("no Kiwibro window open: stopped the model (frees its memory)")

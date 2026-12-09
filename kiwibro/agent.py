@@ -1097,6 +1097,7 @@ class AgentManager:
             self.readiness.before_turn(
                 model, turn.conversation_id, abort=turn.abort,
                 on_wait=lambda: turn.emit("status", {"phase": "thinking", "label": "Getting the model ready"}),
+                tools=tool_list,
             )
             self._raise_if_aborted(turn)
 

@@ -22,6 +22,7 @@ import {
   clear,
   openPopover,
   closePopover,
+  repositionPopover,
   closeSheet,
   popoverIsOpen,
   wireDialog,
@@ -404,7 +405,9 @@ function modelLabel(id) {
 function modelPlainLine(model) {
   const parts = [];
   if (model.size_bytes) parts.push(`${(model.size_bytes / 1e9).toFixed(1)} GB`);
-  parts.push(model.state === "loaded" ? "ready now" : "loads on first message");
+  if (model.state === "loaded") parts.push("ready now");
+  else if (state.mind?.usable && !state.settings?.helper_leads) parts.push("loads when needed");
+  else parts.push("loads on first message");
   return parts.join(" · ");
 }
 
@@ -445,7 +448,6 @@ function buildModelMenu(menu) {
         "data-model-id": "none",
       },
       [
-        el("span", { class: "status-dot", "data-tone": "idle" }),
         el("span", { class: "menu-item-body" }, [
           el("span", { class: "menu-item-name", text: "No helper" }),
           el("span", { class: "menu-item-meta", text: "Kiwi Mind answers everything" }),
@@ -519,6 +521,52 @@ function buildModelMenu(menu) {
     menu.append(el("div", { class: "menu-sep" }));
   }
 
+  if (usable && choice && choice !== "none") {
+    const leading = Boolean(state.settings?.helper_leads);
+    const leadSwitch = el("span", {
+      class: "switch",
+      "aria-hidden": "true",
+      "aria-checked": String(leading),
+      style: "pointer-events:none;flex:none;",
+    });
+    const leadRow = el(
+      "button",
+      {
+        class: "menu-item menu-lead-toggle",
+        type: "button",
+        role: "menuitemcheckbox",
+        "aria-checked": String(leading),
+        "data-menu-key": "helper-leads",
+      },
+      [
+        el("span", { class: "menu-item-body" }, [
+          el("span", { class: "menu-item-name", text: "Helper leads the chat" }),
+          el("span", {
+            class: "menu-item-meta",
+            text: leading ? "Helper writes every turn" : "Kiwi Mind leads; helper backs it up",
+          }),
+        ]),
+        leadSwitch,
+      ],
+    );
+    leadRow.addEventListener("click", async () => {
+      const next = !Boolean(state.settings?.helper_leads);
+      leadRow.disabled = true;
+      try {
+        await patchSettingsAndSync({ helper_leads: next });
+        if (menu.isConnected) rebuildModelMenu(menu);
+        toast(
+          next ? `${modelLabel(choice)} now leads the chat` : "Kiwi Mind leads the chat again",
+          { iconName: "cube" },
+        );
+      } catch (error) {
+        leadRow.disabled = false;
+        toast(error?.message || "Couldn't update helper setting", { tone: "error", iconName: "alert" });
+      }
+    });
+    menu.append(leadRow, el("div", { class: "menu-sep" }));
+  }
+
   const manage = el("button", { class: "menu-item menu-manage", type: "button", role: "menuitem" }, [
     icon("cube"),
     el("span", { class: "menu-item-body" }, [el("span", { class: "menu-item-name", text: "Get or remove models" })]),
@@ -528,8 +576,15 @@ function buildModelMenu(menu) {
     modelsView?.open();
   });
   menu.append(manage);
+}
 
-  menu.addEventListener("keydown", moveMenuFocus);
+function modelMenuSignature() {
+  const usable = Boolean(state.mind?.usable);
+  const installed = state.mind?.installed;
+  const choice = currentChoice() || "";
+  const leads = Boolean(state.settings?.helper_leads);
+  const modelsKey = state.models.map((m) => `${m.id}:${m.state}:${m.size_bytes || 0}`).join(",");
+  return `${usable}|${installed}|${choice}|${leads}|${state.engineOk}|${state.engineError || ""}|${modelsKey}`;
 }
 
 // Rebuilds an open menu with fresh data and keeps the keyboard focus on the same row.
@@ -537,13 +592,14 @@ function rebuildModelMenu(menu) {
   const active = menu.contains(document.activeElement) ? document.activeElement : null;
   const key = active ? menuRowKey(active) : "";
   buildModelMenu(menu);
+  repositionPopover();
   if (!active) return;
   const rows = $$(".menu-item", menu);
   (rows.find((row) => menuRowKey(row) === key) || rows[0])?.focus({ preventScroll: true });
 }
 
 function menuRowKey(row) {
-  return row.dataset.modelId || (row.classList.contains("menu-manage") ? "manage" : "get");
+  return row.dataset.modelId || row.dataset.menuKey || (row.classList.contains("menu-manage") ? "manage" : "get");
 }
 
 function moveMenuFocus(event) {
@@ -572,9 +628,29 @@ function toggleModelPopover() {
     return;
   }
   const menu = el("div", { class: "menu", role: "menu", "aria-label": "Model" });
+  menu.addEventListener("keydown", moveMenuFocus);
+  let pressing = false;
+  let pendingRebuild = false;
+  menu.addEventListener("pointerdown", () => {
+    pressing = true;
+  });
+  const releasePress = () => {
+    if (!pressing) return;
+    pressing = false;
+    if (pendingRebuild && menu.isConnected) {
+      pendingRebuild = false;
+      rebuildModelMenu(menu);
+    }
+  };
+  window.addEventListener("pointerup", releasePress, { passive: true });
+  window.addEventListener("pointercancel", releasePress, { passive: true });
+  const initialSig = modelMenuSignature();
   buildModelMenu(menu);
   refreshModels({ quiet: true }).then((ok) => {
-    if (ok && menu.isConnected) rebuildModelMenu(menu);
+    if (!ok || !menu.isConnected) return;
+    if (modelMenuSignature() === initialSig) return;
+    if (pressing) pendingRebuild = true;
+    else rebuildModelMenu(menu);
   });
   els.modelPill.setAttribute("aria-expanded", "true");
   openPopover({
@@ -582,7 +658,12 @@ function toggleModelPopover() {
     content: menu,
     align: "center",
     label: "Choose model",
-    onClose: () => els.modelPill.setAttribute("aria-expanded", "false"),
+    id: "model-popover",
+    onClose: () => {
+      window.removeEventListener("pointerup", releasePress);
+      window.removeEventListener("pointercancel", releasePress);
+      els.modelPill.setAttribute("aria-expanded", "false");
+    },
   });
 }
 
@@ -620,17 +701,30 @@ async function pollReadiness() {
 
 async function selectModel(id) {
   if (!id) return true;
-  if (id === currentChoice()) {
-    renderHeaderModel();
+  const alreadySelected = id === currentChoice() && (!state.settings || state.settings.model === id);
+  if (alreadySelected) {
+    await refreshMind();
     return true;
   }
   try {
     const result = await api.selectModel(id);
     state.currentModel = result.current || id;
     if (state.settings) state.settings.model = state.currentModel;
+    if (state.mind) {
+      const picked = state.models.find((m) => m.id === state.currentModel);
+      state.mind = {
+        ...state.mind,
+        helper:
+          state.currentModel === "none"
+            ? null
+            : { id: state.currentModel, name: picked?.name || state.currentModel },
+      };
+    }
+    renderHeaderModel();
     applyReadiness(result.readiness);
-    watchReadiness();
+    if (READINESS_BUSY.has(result.readiness?.phase)) watchReadiness();
     await refreshMind();
+    modelsView?.refreshIfOpen();
     if (id === "none") {
       toast("No helper: Kiwi Mind answers everything", { iconName: "cube" });
       announce("Helper model cleared; Kiwi Mind answers everything");
@@ -650,7 +744,7 @@ async function refreshMind() {
   try {
     state.mind = await api.mind();
   } catch {
-    state.mind = null;
+    if (state.mind === undefined) state.mind = null;
   }
   renderHeaderModel();
   howView?.refreshIfOpen();
@@ -658,12 +752,13 @@ async function refreshMind() {
 
 async function refreshModels({ quiet = false } = {}) {
   try {
-    const [data, mind] = await Promise.all([api.models(), api.mind().catch(() => null)]);
+    const [data, mind] = await Promise.all([api.models(), api.mind().catch(() => undefined)]);
     state.models = Array.isArray(data.models) ? data.models : [];
     state.currentModel = data.current || state.currentModel;
     state.engineOk = Boolean(data.engine_ok);
     state.engineError = data.engine_error || null;
-    state.mind = mind;
+    if (mind !== undefined) state.mind = mind;
+    else if (state.mind === undefined) state.mind = null;
     renderHeaderModel();
     howView?.refreshIfOpen();
     updateComposerState();
@@ -2067,20 +2162,30 @@ function initChrome() {
   window.addEventListener("focus", maybeCheckHealth);
   window.addEventListener("online", refreshOnlineNote);
   window.addEventListener("offline", refreshOnlineNote);
-  window.setInterval(refreshOnlineNote, 30_000);
+  window.setInterval(() => {
+    if (!document.hidden) refreshOnlineNote();
+  }, 30_000);
   window.addEventListener("pagehide", () => {
     if (IS_MOCK) return;
     fetch("/api/window/closing", { method: "POST", cache: "no-store", keepalive: true }).catch(() => {});
   });
+  let hiddenTicks = 0;
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
+      hiddenTicks = 0;
       maybeCheckHealth();
       checkForUpdate();
     }
   });
-  window.setInterval(checkForUpdate, 10_000);
+  window.setInterval(() => {
+    // Keep Presence alive in backgrounded tabs (every 60s < STALE_S 180s) without hammering every 10s.
+    if (document.hidden && ++hiddenTicks % 6 !== 0) return;
+    checkForUpdate();
+  }, 10_000);
 
-  window.setInterval(() => updateRelativeTimes(), 30_000);
+  window.setInterval(() => {
+    if (!document.hidden) updateRelativeTimes();
+  }, 30_000);
   updateRelativeTimes();
 }
 

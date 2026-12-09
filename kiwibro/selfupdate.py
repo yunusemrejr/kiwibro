@@ -215,10 +215,23 @@ class Updater:
         sys.stdout.flush()
         sys.stderr.flush()
         # Werkzeug hands its listening socket over as an inheritable fd (for its reloader);
-        # left open, the new image could not bind the port again. Keep only stdio.
+        # left open, the new image could not bind the port again. Mark all non-stdio fds
+        # close-on-exec so execv releases them atomically without breaking logging if execv fails.
         os.environ.pop("WERKZEUG_SERVER_FD", None)
         os.environ.pop("WERKZEUG_RUN_MAIN", None)
-        os.closerange(3, 65536)
+        try:
+            import fcntl
+
+            for entry in os.listdir("/proc/self/fd"):
+                try:
+                    fd = int(entry)
+                    if fd >= 3:
+                        flags = fcntl.fcntl(fd, fcntl.F_GETFD)
+                        fcntl.fcntl(fd, fcntl.F_SETFD, flags | fcntl.FD_CLOEXEC)
+                except OSError:
+                    pass
+        except (ImportError, OSError):
+            os.closerange(3, 65536)
         os.execv(argv[0], argv)
 
 
