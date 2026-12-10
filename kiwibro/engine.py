@@ -695,7 +695,8 @@ class Server:
         return f"http://127.0.0.1:{self.port}"
 
     def alive(self) -> bool:
-        return self.process.poll() is None
+        poll = getattr(self.process, "poll", None)
+        return callable(poll) and poll() is None
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -1436,14 +1437,15 @@ class DirectEngine:
             servers = list(self._servers.values())
             self._servers.clear()
         for server in servers:
-            if server.alive():
+            if server.alive() and callable(getattr(server.process, "terminate", None)):
                 server.process.terminate()
         for server in servers:
-            if server.alive():
+            if server.alive() and callable(getattr(server.process, "wait", None)):
                 try:
                     server.process.wait(3)
                 except subprocess.TimeoutExpired:
-                    server.process.kill()
+                    if callable(getattr(server.process, "kill", None)):
+                        server.process.kill()
                     server.process.wait(2)
             self._remove_pid(server)
 
@@ -1476,8 +1478,9 @@ class DirectEngine:
 
     def _remove_pid(self, server: Server) -> None:
         folder = self._run_dir()
-        if folder:
-            (folder / f"{server.process.pid}.pid").unlink(missing_ok=True)
+        pid = getattr(server.process, "pid", None)
+        if folder and pid is not None:
+            (folder / f"{pid}.pid").unlink(missing_ok=True)
 
     def _reap_stale(self) -> None:
         """Stop servers an earlier Kiwibro left behind (killed before it could clean up)."""
