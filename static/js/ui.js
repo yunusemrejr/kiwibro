@@ -265,11 +265,19 @@ export function openPopover({
     }
     const rect = popover.getBoundingClientRect();
     let left;
-    if (isNarrow) left = (window.innerWidth - rect.width) / 2;
-    else if (align === "start") left = anchorRect.left;
-    else if (align === "end") left = anchorRect.right - rect.width;
-    else left = anchorRect.left + anchorRect.width / 2 - rect.width / 2;
-    left = clamp(left, margin, Math.max(margin, window.innerWidth - rect.width - margin));
+    if (isNarrow) {
+      left = margin;
+      popover.style.width = `${Math.max(240, window.innerWidth - margin * 2)}px`;
+    } else if (align === "start") {
+      left = anchorRect.left;
+    } else if (align === "end") {
+      left = anchorRect.right - rect.width;
+    } else {
+      left = anchorRect.left + anchorRect.width / 2 - rect.width / 2;
+    }
+    if (!isNarrow) {
+      left = clamp(left, margin, Math.max(margin, window.innerWidth - rect.width - margin));
+    }
     popover.style.left = `${Math.round(left)}px`;
     popover.style.top = `${Math.round(top)}px`;
     popover.style.setProperty("--pop-origin", origin);

@@ -418,11 +418,13 @@ function modelLabel(id) {
   return String(id || "").split("/").pop() || String(id || "");
 }
 
-/* One plain line per model: size and local state ("ready" vs "installed"). */
+/* One plain line per model: size and live memory state ("loaded in memory", "loading…", or "on disk"). */
 function modelPlainLine(model) {
   const parts = [];
   if (model.size_bytes) parts.push(`${(model.size_bytes / 1e9).toFixed(1)} GB`);
-  parts.push(model.state === "loaded" ? "ready" : "installed");
+  const busy = state.readiness?.model === model.id && READINESS_BUSY.has(state.readiness.phase);
+  if (busy) parts.push("loading…");
+  else parts.push(model.state === "loaded" ? "loaded in memory" : "on disk");
   return parts.join(" · ");
 }
 
@@ -545,7 +547,11 @@ function buildModelMenu(menu) {
           el("span", { class: "menu-item-name", text: "Helper leads" }),
           el("span", {
             class: "menu-item-meta",
-            text: !hasHelper ? "Pick a helper first" : leading ? "Writes every turn" : "Backup only",
+            text: !hasHelper
+              ? "Pick a helper first"
+              : leading
+                ? "Helper answers; Kiwi Mind backs up"
+                : "Kiwi Mind answers; helper backs up",
           }),
         ]),
         leadSwitch,
@@ -571,7 +577,6 @@ function buildModelMenu(menu) {
   }
 
   const manage = el("button", { class: "menu-item menu-manage", type: "button", role: "menuitem" }, [
-    icon("cube"),
     el("span", { class: "menu-item-body" }, [el("span", { class: "menu-item-name", text: "Get or remove models" })]),
   ]);
   manage.addEventListener("click", () => {
