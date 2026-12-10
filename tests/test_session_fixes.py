@@ -114,3 +114,31 @@ def test_deferred_unload_respects_reenabled_mind(env, monkeypatch):
     agent.unload_mind_when_idle()
     agent._cleanup(turn)
     assert not agent._pending_mind_unload
+
+
+def test_thinking_off_disables_template_thinking_and_bounds_budget():
+    profile = inference.model_profile("x-1b", {"key": "x-1b", "capabilities": {"reasoning": {"allowed_options": ["off", "on"]}}})
+    off = inference.budget_payload(profile, think=False, must_act=False)
+    assert off["chat_template_kwargs"] == {"enable_thinking": False}
+    assert off["reasoning_effort"] == "none"
+    assert off["thinking_budget_tokens"] == 0
+    assert off["reasoning_budget"] == 0
+
+    on_simple = inference.budget_payload(profile, think=True, must_act=False, max_budget=inference.SIMPLE_THINK_BUDGET_TOKENS)
+    assert on_simple["chat_template_kwargs"] == {"enable_thinking": True}
+    assert on_simple["thinking_budget_tokens"] == inference.SIMPLE_THINK_BUDGET_TOKENS
+    assert on_simple["reasoning_budget"] == inference.SIMPLE_THINK_BUDGET_TOKENS
+    assert inference.OPEN_THINK_BUDGET_TOKENS <= 512
+    assert inference.THINK_BUDGET_TOKENS <= 384
+
+
+def test_explicit_thinking_off_applies_to_unannotated_model(env):
+    env.settings_patch({"simple_mode": True, "reasoning": "off"})
+    env.fake.stream_script = [ChatResult(content="Fast reply.")]
+    events, _ = chat_events(env, "hi")
+    assert any(e == "done" for e, _ in events)
+    extra = env.fake.stream_calls[-1]["extra"] or {}
+    assert extra.get("chat_template_kwargs") == {"enable_thinking": False}
+    assert extra.get("reasoning_effort") == "none"
+    assert extra.get("thinking_budget_tokens") == 0
+    assert extra.get("reasoning_budget") == 0

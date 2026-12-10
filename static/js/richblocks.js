@@ -159,10 +159,17 @@ function enhanceBlock(block) {
 
   const complete = isComplete(source, kind);
   const preview = kind === "svg" ? svgPanel(source) : htmlPanel(source);
+  const expandIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  expandIcon.setAttribute("viewBox", "0 0 16 16");
+  expandIcon.setAttribute("aria-hidden", "true");
+  const expandPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  expandPath.setAttribute("d", "M10 2h4v4M6 14H2v-4M14 2l-4.5 4.5M2 14l4.5-4.5");
+  expandIcon.append(expandPath);
   const expand = make(
     "button",
     { type: "button", class: "rich-expand", "aria-expanded": "false" },
-    "Expand",
+    expandIcon,
+    make("span", { class: "rich-expand-label" }, "Expand"),
   );
   expand.hidden = !complete;
   preview.hidden = !complete;
@@ -253,7 +260,9 @@ function toggleExpand(button) {
   const expanded = !frame.classList.contains("is-expanded");
   frame.classList.toggle("is-expanded", expanded);
   button.setAttribute("aria-expanded", String(expanded));
-  button.textContent = expanded ? "Collapse" : "Expand";
+  const label = button.querySelector(".rich-expand-label");
+  if (label) label.textContent = expanded ? "Collapse" : "Expand";
+  else button.textContent = expanded ? "Collapse" : "Expand";
 }
 
 /** Handles preview tab and expand clicks. Returns true when the event was used. */

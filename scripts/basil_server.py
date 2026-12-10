@@ -262,6 +262,12 @@ class Handler(BaseHTTPRequestHandler):
     def _complete(self, body: dict) -> None:
         kwargs = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
         think = bool(kwargs.get("enable_thinking", False))
+        if (
+            body.get("reasoning_effort") == "none"
+            or body.get("thinking_budget_tokens") == 0
+            or body.get("reasoning_budget") == 0
+        ):
+            think = False
         requested = body.get("max_tokens") or body.get("max_completion_tokens") or 1024
         max_new = max(0, min(int(requested), MAX_NEW_CAP))
         temperature = min(max(float(body.get("temperature") or 0.0), 0.0), 2.0)

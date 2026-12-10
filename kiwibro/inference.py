@@ -280,8 +280,10 @@ def reasoning_payload(profile: ModelProfile, *, think: bool) -> dict[str, Any]:
 # budget, so there an acting round that thinks past THINK_BUDGET_CHARS is cut off and
 # retried with thinking off instead.
 TEMPLATE_THINKING = {"chat_template_kwargs": {"enable_thinking": True}}
-THINK_BUDGET_TOKENS = 1000  # acting rounds (≈ THINK_BUDGET_CHARS)
-OPEN_THINK_BUDGET_TOKENS = 2500  # a turn's first round, where the work is worked out
+TEMPLATE_NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}
+THINK_BUDGET_TOKENS = 320  # acting rounds: snappy on CPU/iGPU laptops
+OPEN_THINK_BUDGET_TOKENS = 512  # first round: bounded so thinking never stalls for minutes
+SIMPLE_THINK_BUDGET_TOKENS = 256  # Simple Mode: concise reasoning when user enables thinking
 # Written into the thought just before llama.cpp closes it, in the model's own voice. Without
 # it a cut-off model kept reasoning in its visible answer (spark-x2.6, 40-token budget: 400
 # tokens of answer-side reasoning); with it the answer came straight away (112 tokens). Never
@@ -290,7 +292,7 @@ BUDGET_MESSAGES = {
     True: "\n\nI have thought about this enough. Now I act on it, without more deliberation.\n",
     False: "\n\nI have thought about this enough. Now I answer, directly and clearly.\n",
 }
-BUDGET_KEYS = frozenset({"thinking_budget_tokens", "reasoning_budget_message"})  # never rendered
+BUDGET_KEYS = frozenset({"thinking_budget_tokens", "reasoning_budget", "reasoning_budget_message"})  # never rendered
 
 
 def uses_budgets(profile: ModelProfile, direct: bool) -> bool:
@@ -298,13 +300,23 @@ def uses_budgets(profile: ModelProfile, direct: bool) -> bool:
     return direct and bool(profile.reasoning)
 
 
-def budget_payload(profile: ModelProfile, *, think: bool, must_act: bool) -> dict[str, Any]:
-    """Direct-engine request fields for a thinking decision (see TEMPLATE_THINKING)."""
-    budget = 0 if not think else THINK_BUDGET_TOKENS if must_act else OPEN_THINK_BUDGET_TOKENS
+def budget_payload(
+    profile: ModelProfile, *, think: bool, must_act: bool, max_budget: int | None = None
+) -> dict[str, Any]:
+    """Direct-engine request fields for a thinking decision."""
+    if not think:
+        base = TEMPLATE_NO_THINKING if profile.reasoning_toggle else {}
+        return {**base, **NO_THINKING, "thinking_budget_tokens": 0, "reasoning_budget": 0}
+    budget = THINK_BUDGET_TOKENS if must_act else OPEN_THINK_BUDGET_TOKENS
+    if max_budget is not None:
+        budget = min(budget, max(64, int(max_budget)))
     base = TEMPLATE_THINKING if profile.reasoning_toggle else {}
-    if not budget:
-        return {**base, "thinking_budget_tokens": 0}
-    return {**base, "thinking_budget_tokens": budget, "reasoning_budget_message": BUDGET_MESSAGES[must_act]}
+    return {
+        **base,
+        "thinking_budget_tokens": budget,
+        "reasoning_budget": budget,
+        "reasoning_budget_message": BUDGET_MESSAGES[must_act],
+    }
 
 
 def adaptive_budget(text: str, *, sense_reading=None, history_turns: int = 0, model_id=None) -> dict:

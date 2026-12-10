@@ -3218,14 +3218,20 @@ class AgentManager:
         must_act = not answer_only and (round_index > 0 or (turn.plan is not None and bool(turn.plan.remaining())))
 
         def request_fields(thinking: bool) -> dict[str, Any]:
-            fields = (inference.budget_payload(profile, think=thinking, must_act=must_act) if budgets
+            cap = inference.SIMPLE_THINK_BUDGET_TOKENS if turn.simple_mode else None
+            fields = (inference.budget_payload(profile, think=thinking, must_act=must_act, max_budget=cap) if budgets
                       else inference.reasoning_payload(profile, think=thinking))
-            if budgets and thinking and turn.sense_trace and float(turn.sense_trace.get("complexity") or 0.0) >= 0.65:
-                fields["thinking_budget_tokens"] = max(fields["thinking_budget_tokens"], int(turn.sense_trace.get("budget") or 0))
-            if native_mind and not thinking:
-                # Some native templates still generate reasoning with a zero budget.
-                # Keep the user's Off setting and Auto's shallow turns off in the template.
+            if budgets and thinking and not turn.simple_mode and turn.sense_trace and float(turn.sense_trace.get("complexity") or 0.0) >= 0.65:
+                boosted = min(inference.OPEN_THINK_BUDGET_TOKENS * 2, max(fields["thinking_budget_tokens"], int(turn.sense_trace.get("budget") or 0)))
+                fields["thinking_budget_tokens"] = boosted
+                fields["reasoning_budget"] = boosted
+            explicit_off = settings.get("reasoning") == "off"
+            if not thinking and (explicit_off or native_mind or profile.reasoning_toggle):
+                # Enforce Off in the chat template too (Basil-1B, Qwen3, Gemma4, unannotated GGUFs, llama.cpp).
                 fields = {**fields, **inference.NO_THINKING, "chat_template_kwargs": {"enable_thinking": False}}
+                if budgets or explicit_off or self.llm.direct_on():
+                    fields["thinking_budget_tokens"] = 0
+                    fields["reasoning_budget"] = 0
             return fields
 
         def rendered(fields: dict[str, Any]) -> dict[str, Any]:
@@ -3295,15 +3301,21 @@ class AgentManager:
                 if budgets:  # the runtime ignored the budget: switch thinking off in the template too
                     request_extra = {k: v for k, v in request_extra.items() if k != "reasoning_budget_message"}
                     request_extra["thinking_budget_tokens"] = 0
+                    request_extra["reasoning_budget"] = 0
+                    request_extra["reasoning_effort"] = "none"
                     if profile.reasoning_toggle:
                         request_extra["chat_template_kwargs"] = {"enable_thinking": False}
                 else:
                     request_extra = {**request_extra, **inference.reasoning_payload(profile, think=False)}
             if budgets:  # llama.cpp ends the thought at its budget; this only catches a runtime that doesn't
-                limit = 8 * max(250, int(request_extra.get("thinking_budget_tokens") or 0))
+                tok_cap = int(request_extra.get("thinking_budget_tokens") or 0)
+                limit = 0 if tok_cap == 0 else 6 * max(250, tok_cap)
             else:
                 no_thinking = request_extra.get("reasoning_effort") == "none"
-                limit = inference.THINK_BUDGET_CHARS if think and must_act and not no_thinking else 0
+                if think and not no_thinking and (must_act or turn.simple_mode):
+                    limit = (inference.SIMPLE_THINK_BUDGET_TOKENS * 4) if turn.simple_mode else inference.THINK_BUDGET_CHARS
+                else:
+                    limit = 0
             turn.think_chars, turn.think_budget = 0, limit
             request_extra = {**request_extra, **self._adapter_extra(turn, model, prepared)}
             request_tools = tool_list or muted

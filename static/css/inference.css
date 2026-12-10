@@ -1,9 +1,12 @@
 /* Inference controls (static/js/inference.js): thinking toggle, per-reply
    speed line, context-window popover. Uses app.css tokens only. */
 
-/* Sits beside the Agent toggle: the auto margin absorbs the composer bar's free space. */
+/* Sits cleanly in the composer bar without pushing sibling controls apart. */
 .think-toggle {
-  margin-right: auto;
+  margin-right: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
 }
 
 .think-toggle .think-mode {

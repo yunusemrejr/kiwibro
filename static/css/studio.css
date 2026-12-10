@@ -1581,10 +1581,10 @@ body {
 
 .composer {
   border-radius: 10px;
-  border: 1.5px solid var(--line-2);
+  border: 1px solid var(--line-2);
   background: var(--surface);
   box-shadow: var(--shadow-2);
-  overflow: hidden;
+  overflow: visible;
   transition: border-color var(--dur) var(--ease);
 }
 
@@ -2044,11 +2044,11 @@ body {
   }
 }
 
-/* Model routing uses the exact same .menu-item list, inset, and checkmark as the model rows below. */
+/* Model routing: clean single-line parallel options with radio dots (no competing row fill). */
 .menu-group-label {
   padding: 6px 12px 3px;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--ink-2);
 }
 .menu-routing-group {
@@ -2056,29 +2056,77 @@ body {
   flex-direction: column;
   gap: 1px;
 }
+.menu-routing-option {
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+.menu-routing-option .menu-item-name {
+  font-weight: 450;
+  font-size: 13px;
+}
+.menu-routing-option.is-selected {
+  background: transparent !important;
+}
+.menu-routing-option.is-selected:hover {
+  background: var(--hover-subtle) !important;
+}
+.menu-routing-option.is-selected .menu-item-name {
+  font-weight: 600;
+  color: var(--ink);
+}
+.menu-radio-dot {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-2);
+  display: inline-grid;
+  place-items: center;
+}
+.menu-routing-option.is-selected .menu-radio-dot {
+  border-color: var(--accent);
+}
+.menu-routing-option.is-selected .menu-radio-dot::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+:root[data-theme="dark"] .menu-item-meta {
+  color: color-mix(in oklch, var(--ink) 74%, var(--surface));
+}
 .menu-routing-option:disabled, .dock-switch:disabled { opacity: .5; cursor: not-allowed; }
 .menu-routing-option:focus-visible, .dock-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.model-pill-name.is-split { display: inline-flex; gap: 3px; min-width: 0; }
-.model-pill-main, .model-pill-helper { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.model-pill-helper { flex: 0 0 auto; }
+.model-pill-name.is-split { display: inline-flex; gap: 5px; min-width: 0; max-width: 100%; }
+.model-pill-main { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-pill-helper { flex: 0 10 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
+@media (max-width: 420px) {
+  .model-pill-main { flex: 0 0 auto; max-width: 14ch; }
+}
 
-/* Single-row composer bar; Simple Mode collapses empty Kiwi Sense column & aligns composer to chat width. */
-.composer-bar { flex-wrap: nowrap; align-items: center; gap: 8px; }
-.composer-left { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-width: 0; flex: 1 1 auto; }
+/* Single-row composer bar; Simple Mode collapses Kiwi Sense rail and aligns composer 1:1 with .chat. */
+.composer-input { border-radius: 9px 9px 0 0; }
+.composer .sense-strip { border-bottom: 0; border-radius: 0 0 9px 9px; }
+.composer-bar { flex-wrap: nowrap; align-items: center; gap: 8px; min-height: 44px; }
+.composer-left { display: flex; align-items: center; flex-wrap: nowrap; gap: 10px; min-width: 0; flex: 1 1 auto; }
 .composer-right { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
-.composer-left > #simple-mode-toggle { order: 0; }
-.composer-left > #agent-toggle { order: 1; }
-.composer-left > #private-toggle { order: 2; color: var(--ink-2); }
-.composer-left > .attach-btn { order: 3; }
-.composer-left > .think-toggle { order: 4; }
 .composer-left > .dock-switch[hidden] { display: none; }
+.composer-left .dock-switch { min-height: 28px; padding: 3px 2px; cursor: pointer; }
+.composer-left .attach-btn { height: 28px; width: 28px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; order: 9; }
+.composer-left .think-toggle { order: 10; }
+:root[data-theme="dark"] .dock-switch-knob { background: var(--ink); }
+:root[data-theme="dark"] .dock-switch[aria-checked="true"] .dock-switch-knob { background: var(--green-ink); }
 body.is-simple-mode .sense-strip,
 body.is-simple-mode .marginalia,
 body.is-simple-mode .dock-spacer { display: none; }
+body.is-simple-mode .main:not(.is-desk-home) .dock { border-top: 0; }
 body.is-simple-mode .main:not(.is-desk-home) .ledger-shell,
 body.is-simple-mode .main:not(.is-desk-home) .dock-inner {
-  grid-template-columns: minmax(0, 1fr);
-  justify-items: center;
+  display: block;
+  width: 100%;
+  max-width: none;
+  margin: 0;
 }
 body.is-simple-mode .main:not(.is-desk-home) .chat,
 body.is-simple-mode .main:not(.is-desk-home) .dock-composer-col {
@@ -2089,14 +2137,20 @@ body.is-simple-mode .main:not(.is-desk-home) .dock-composer-col {
 body.is-simple-mode .main:not(.is-desk-home) .dock-composer-col .composer { width: 100%; max-width: 100%; }
 #simple-mode-toggle[aria-checked="true"] { color: var(--ink); font-weight: 500; }
 @media (max-width: 640px) {
-  .composer-bar { gap: 6px; }
-  .composer-left { gap: 6px; overflow-x: auto; scrollbar-width: none; }
+  .composer-bar { gap: 8px; padding: 6px 10px 8px; }
+  .composer-left { gap: 10px; padding: 2px 0; overflow-x: auto; scrollbar-width: none; }
   .composer-left::-webkit-scrollbar { display: none; }
-  .composer-left .dock-switch { flex: 0 0 auto; }
-  .composer-left .dock-switch-label { font-size: 12px; }
+  .composer-left .dock-switch { flex: 0 0 auto; gap: 6px; min-height: 30px; }
+  .composer-left .dock-switch-track { width: 28px; height: 16px; }
+  .composer-left .dock-switch-knob { width: 12px; height: 12px; }
+  .composer-left .dock-switch[aria-checked="true"] .dock-switch-knob { transform: translateX(12px); }
+  .composer-left .dock-switch-label { font-size: 12.5px; }
 }
 
 .code-head .rich-expand {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   margin-right: 4px;
   padding: 4px 8px;
   border: 0;
@@ -2109,12 +2163,14 @@ body.is-simple-mode .main:not(.is-desk-home) .dock-composer-col .composer { widt
   cursor: pointer;
 }
 .code-head .rich-expand:hover { color: var(--ink); background: var(--surface); }
+.code-head .rich-expand svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.8; }
 .rich-preview {
   padding: 0;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--line);
   border-top: 0;
   border-radius: 0 0 var(--radius-sm) var(--radius-sm);
   overflow: hidden;
+  background: var(--surface);
 }
 .rich-preview .rich-frame {
   border: 0;

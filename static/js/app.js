@@ -374,30 +374,27 @@ function renderHeaderModel() {
     els.modelPillName.replaceChildren(
       el("span", {
         class: "model-pill-main",
-        style: "flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;min-width:0;white-space:nowrap;",
         text: leads ? helperPart : name,
       }),
       el("span", {
         class: "model-pill-helper",
-        style: "color:var(--ink-2);flex:0 0 auto;overflow:hidden;text-overflow:ellipsis;min-width:0;",
-        text: leads ? "+ Kiwi Mind" : `+ ${helperPart}`,
+        text: leads ? "· main" : `+ ${helperPart}`,
       }),
     );
   } else if (mind && !helper && !state.unreachable) {
     els.modelPillName.replaceChildren(
       el("span", { class: "model-pill-main", text: name }),
-      el("span", { class: "model-pill-helper", style: "color:var(--ink-2);", text: "· only" }),
     );
   } else if (state.mind?.turned_off && state.currentModel && !state.unreachable) {
     els.modelPillName.replaceChildren(
       el("span", { class: "model-pill-main", text: modelLabel(state.currentModel) }),
-      el("span", { class: "model-pill-helper", style: "color:var(--ink-2);", text: "· only" }),
+      el("span", { class: "model-pill-helper", text: "· solo" }),
     );
     title = `${state.currentModel} — Kiwi Mind off`;
   } else {
     els.modelPillName.textContent = name;
   }
-  els.modelPillName.classList.toggle("is-split", Boolean((mind || (state.mind?.turned_off && state.currentModel)) && !state.unreachable));
+  els.modelPillName.classList.toggle("is-split", Boolean(((mind && helper) || (state.mind?.turned_off && state.currentModel)) && !state.unreachable));
   els.modelDot.dataset.tone = tone;
   els.modelPill.title = title;
   els.offlineNote.hidden = state.unreachable || state.online !== false;
@@ -416,7 +413,7 @@ function currentChoice() {
 
 // Who wrote a reply, from the stream's `brain` event (server: mind/conductor.py).
 function brainLine(data) {
-  if (data?.brain === "kiwimind") return data.skill ? `Kiwi Mind · ${data.skill}` : "Kiwi Mind";
+  if (data?.brain === "kiwimind") return "Kiwi Mind";
   if (data?.brain === "helper" && state.mind?.usable && data.name) {
     const role = data.lead || state.settings?.helper_leads ? "main" : "helper";
     return `${modelLabel(data.name)} · ${role}`;
@@ -469,12 +466,12 @@ function buildModelMenu(menu) {
           : "mind-leads";
     const group = el("div", { class: "menu-routing-group", role: "radiogroup", "aria-label": "Model routing" });
     const options = [
-      ["mind-leads", "Kiwi Mind leads", `${helperName} as helper`],
-      ["helper-leads", `${helperName} as main`, "Kiwi Mind as helper"],
-      ["mind-only", "Kiwi Mind only", "One model, no helper"],
-      ["mind-off", "Kiwi Mind off", `${helperName} only`],
+      ["mind-leads", `Kiwi Mind main · ${helperName} helper`],
+      ["helper-leads", `${helperName} main · Kiwi Mind helper`],
+      ["mind-only", "Kiwi Mind only · no helper"],
+      ["mind-off", `${helperName} only · Kiwi Mind off`],
     ];
-    for (const [id, label, desc] of options) {
+    for (const [id, label] of options) {
       const needsModel = id !== "mind-only";
       const unavailable = needsModel && !state.models.length;
       const isSelected = id === selected;
@@ -485,13 +482,12 @@ function buildModelMenu(menu) {
         "aria-checked": String(isSelected),
         "data-routing": id,
         disabled: unavailable,
-        title: unavailable ? "Download a model first" : `${label} — ${desc}`,
+        title: unavailable ? "Download a model first" : label,
       }, [
         el("span", { class: "menu-item-body" }, [
           el("span", { class: "menu-item-name", text: label }),
-          el("span", { class: "menu-item-meta", text: desc }),
         ]),
-        isSelected ? icon("check", "icon-sm menu-check") : el("span", { class: "menu-check-spacer" }),
+        el("span", { class: "menu-radio-dot", "aria-hidden": "true" }),
       ]);
       segment.addEventListener("click", async () => {
         for (const button of group.querySelectorAll("button")) button.disabled = true;
@@ -525,11 +521,18 @@ function buildModelMenu(menu) {
       const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
       buttons[(index + step + buttons.length) % buttons.length].focus();
     });
+    const slotHeading = selected === "mind-leads"
+      ? "Helper model"
+      : selected === "helper-leads"
+        ? "Main model"
+        : selected === "mind-off"
+          ? "Single model"
+          : "Helper model (off)";
     menu.append(
       el("div", { class: "menu-group-label", text: "Routing" }),
       group,
       el("div", { class: "menu-sep" }),
-      el("div", { class: "menu-group-label", text: "Models" }),
+      el("div", { class: "menu-group-label", text: slotHeading }),
     );
   }
 
