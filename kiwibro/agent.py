@@ -1167,6 +1167,7 @@ class AgentManager:
                                                turn_context=turn_context, allow_tools=bool(tool_list or text_mode))
                 self._emit_context(turn, prepared)
 
+        overthinking_stopped = False
         for round_index in range(max_rounds):
             self._raise_if_aborted(turn)
             if round_index > 0:
@@ -1230,7 +1231,7 @@ class AgentManager:
                          turn.conversation_id, round_index, len(result.tool_calls))
                 result.tool_calls = []
                 turn.nudged = turn.nudged or not result.content.strip()  # the answer given before stands
-            if not turn.nudged and toolcall.is_empty_reply(result.content, result.tool_calls):
+            if not turn.nudged and result.finish_reason != "overthinking" and toolcall.is_empty_reply(result.content, result.tool_calls):
                 # Small models sometimes stop with an empty reply (most often after tool
                 # results); one transient nudge (never stored) gets them going.
                 turn.nudged = True
@@ -1249,6 +1250,8 @@ class AgentManager:
             )
             if turn.simple_mode:
                 result.tool_calls = []
+            if result.finish_reason == "overthinking" and not result.content.strip():
+                overthinking_stopped = True
             if result.tools_disabled:
                 tool_list = None
             if not turn.simple_mode:
@@ -1418,7 +1421,7 @@ class AgentManager:
 
         if model != turn.model or turn.prompt_changed:
             model, system_prompt, tool_list, text_mode, prepared = self._state_for(turn)
-        if not turn.reply_text.strip():
+        if not turn.reply_text.strip() and not overthinking_stopped:
             self._answer_anyway(turn, model, prepared, tool_list, text_mode)
         self._show_bulletin(turn, model)
         self._report_broken_files(turn, model)
@@ -3226,12 +3229,11 @@ class AgentManager:
                 fields["thinking_budget_tokens"] = boosted
                 fields["reasoning_budget"] = boosted
             explicit_off = settings.get("reasoning") == "off"
-            if not thinking and (explicit_off or native_mind or profile.reasoning_toggle):
-                # Enforce Off in the chat template too (Basil-1B, Qwen3, Gemma4, unannotated GGUFs, llama.cpp).
+            if not thinking and (explicit_off or native_mind or profile.reasoning_toggle or not profile.reasoning):
+                # Enforce Off in the chat template too (Basil-1B, Qwen3, Gemma4, unannotated GGUFs, attached servers).
                 fields = {**fields, **inference.NO_THINKING, "chat_template_kwargs": {"enable_thinking": False}}
-                if budgets or explicit_off or self.llm.direct_on():
-                    fields["thinking_budget_tokens"] = 0
-                    fields["reasoning_budget"] = 0
+                fields["thinking_budget_tokens"] = 0
+                fields["reasoning_budget"] = 0
             return fields
 
         def rendered(fields: dict[str, Any]) -> dict[str, Any]:
@@ -3296,26 +3298,30 @@ class AgentManager:
             if correction:
                 messages = [*messages, {"role": "user", "content": correction}]
             if overthought:  # act without thinking this once (also transient)
-                if not answer_only:
+                if not answer_only and not turn.simple_mode:
                     messages = [*messages, {"role": "user", "content": prompts.ACT_NOW.format(step=self._next_step(turn))}]
-                if budgets:  # the runtime ignored the budget: switch thinking off in the template too
-                    request_extra = {k: v for k, v in request_extra.items() if k != "reasoning_budget_message"}
-                    request_extra["thinking_budget_tokens"] = 0
-                    request_extra["reasoning_budget"] = 0
-                    request_extra["reasoning_effort"] = "none"
-                    if profile.reasoning_toggle:
-                        request_extra["chat_template_kwargs"] = {"enable_thinking": False}
-                else:
-                    request_extra = {**request_extra, **inference.reasoning_payload(profile, think=False)}
-            if budgets:  # llama.cpp ends the thought at its budget; this only catches a runtime that doesn't
+                request_extra = {k: v for k, v in request_extra.items() if k != "reasoning_budget_message"}
+                request_extra = {
+                    **request_extra,
+                    **inference.reasoning_payload(profile, think=False),
+                    **inference.NO_THINKING,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "thinking_budget_tokens": 0,
+                    "reasoning_budget": 0,
+                }
+            off_think_limit = min(2000, inference.THINK_BUDGET_CHARS)  # catches a runtime that ignores thinking=off without cutting short normal answers
+            no_thinking = overthought or not think or request_extra.get("reasoning_effort") == "none"
+            if no_thinking:
+                limit = off_think_limit
+            elif budgets:  # llama.cpp ends the thought at its budget; this only catches a runtime that doesn't
                 tok_cap = int(request_extra.get("thinking_budget_tokens") or 0)
-                limit = 0 if tok_cap == 0 else 6 * max(250, tok_cap)
+                limit = off_think_limit if tok_cap <= 0 else 6 * max(250, tok_cap)
+            elif turn.simple_mode:
+                limit = inference.SIMPLE_THINK_BUDGET_TOKENS * 4
+            elif must_act:
+                limit = inference.THINK_BUDGET_CHARS
             else:
-                no_thinking = request_extra.get("reasoning_effort") == "none"
-                if think and not no_thinking and (must_act or turn.simple_mode):
-                    limit = (inference.SIMPLE_THINK_BUDGET_TOKENS * 4) if turn.simple_mode else inference.THINK_BUDGET_CHARS
-                else:
-                    limit = 0
+                limit = inference.OPEN_THINK_BUDGET_TOKENS * 5
             turn.think_chars, turn.think_budget = 0, limit
             request_extra = {**request_extra, **self._adapter_extra(turn, model, prepared)}
             request_tools = tool_list or muted
@@ -3379,9 +3385,12 @@ class AgentManager:
                 turn.timer.finish()
                 log.info("turn %s round %s: thought %s chars without acting; acting with thinking off",
                          turn.conversation_id, round_index, turn.think_chars)
-                if overthought:  # thinking could not be switched off: end the round, the plan follows up
+                if overthought or (not think and (answer_only or turn.simple_mode)):  # thinking could not be switched off: stop cleanly
                     return ChatResult(content=turn.partial_text, finish_reason="overthinking")
                 overthought = True
+                turn.partial_reasoning = ""
+                turn.partial_text = ""
+                turn.emit("rewrite", {"text": "", "reasoning": ""})
                 turn.emit("status", {"phase": "thinking", "label": "Acting on it"})
             except steer.Redirect as redirect:
                 # Cut off after the sentence that went wrong; the next attempt reuses the cached prefix.

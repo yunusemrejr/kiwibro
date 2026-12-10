@@ -524,7 +524,8 @@ def test_direct_engine_steers_thinking_with_budgets_and_never_changes_the_templa
     env.settings_patch({"reasoning": "on"})
     chat_events(env, "Write a doc about kiwis to ~/Desktop/goal/raspberry.md")  # thinks, and must act
     templates = [{k: v for k, v in c["extra"].items() if k not in inference.BUDGET_KEYS} for c in calls]
-    assert all(t == {"chat_template_kwargs": {"enable_thinking": True}} for t in templates), templates
+    assert templates[0] == {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"}
+    assert all(t == {"chat_template_kwargs": {"enable_thinking": True}} for t in templates[1:]), templates
     assert [c["extra"]["thinking_budget_tokens"] for c in calls] == [
         0, inference.THINK_BUDGET_TOKENS, inference.THINK_BUDGET_TOKENS,
     ]

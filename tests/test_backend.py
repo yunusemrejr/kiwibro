@@ -119,6 +119,7 @@ class FakeLLM:
         extra: Any = None,
         on_rewrite: Any = None,
         open_call: bool = False,
+        on_first_token: Any = None,
     ) -> ChatResult:
         self.stream_calls.append(
             {"model": model, "messages": messages, "tools": tools, "abort": abort, "extra": extra,

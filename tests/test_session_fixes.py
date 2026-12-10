@@ -142,3 +142,53 @@ def test_explicit_thinking_off_applies_to_unannotated_model(env):
     assert extra.get("reasoning_effort") == "none"
     assert extra.get("thinking_budget_tokens") == 0
     assert extra.get("reasoning_budget") == 0
+
+
+def test_auto_no_thinking_and_overthinking_stop_on_stubborn_attached_model(env, monkeypatch):
+    env.settings_patch({"simple_mode": True, "reasoning": "auto"})
+    calls: list[dict] = []
+    chunks_per_call: list[int] = []
+
+    def stream_chat(**kwargs):
+        calls.append(kwargs)
+        sent = 0
+        try:
+            for i in range(100):
+                sent += 1
+                kwargs["on_reasoning"](f"Stubborn thought {i} ignoring off switch; ")
+        finally:
+            chunks_per_call.append(sent)
+        return ChatResult(reasoning="never stops")
+
+    monkeypatch.setattr(env.svc.llm, "stream_chat", stream_chat)
+    chat_events(env, "hi")
+    # Small talk disables thinking even on an unannotated/attached server, and a runtime that
+    # ignores thinking-off is cut short once without cascading into redundant aborted retries.
+    assert len(calls) == 1
+    assert chunks_per_call[0] < 60, chunks_per_call
+    extra = calls[0]["extra"] or {}
+    assert extra.get("chat_template_kwargs") == {"enable_thinking": False}
+    assert extra.get("reasoning_effort") == "none"
+    assert extra.get("thinking_budget_tokens") == 0
+    assert extra.get("reasoning_budget") == 0
+
+
+def test_round_zero_attached_model_thinking_is_bounded(env, monkeypatch):
+    env.settings_patch({"simple_mode": False, "reasoning": "on"})
+    calls: list[dict] = []
+
+    def stream_chat(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            for i in range(120):
+                kwargs["on_reasoning"](f"Long open thought {i} without answering yet; ")
+            return ChatResult(reasoning="unbounded")
+        return ChatResult(content="Bounded answer.")
+
+    monkeypatch.setattr(env.svc.llm, "stream_chat", stream_chat)
+    events, _ = chat_events(env, "Explain how TCP congestion control works in detail")
+    assert any(e == "done" for e, _ in events)
+    assert len(calls) == 2
+    retry_extra = calls[1]["extra"] or {}
+    assert retry_extra.get("chat_template_kwargs") == {"enable_thinking": False}
+    assert retry_extra.get("reasoning_effort") == "none"
