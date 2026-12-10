@@ -40,7 +40,9 @@ class Mind:
         helper_stream: Callable[..., ChatResult], base_url: str | None = None, node: str | None = None,
         runtime: Callable[[], LlamaRuntime | None] | None = None,
         native_engine: Callable[[], DirectEngine] | None = None,
+        settings_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
+        self._settings_provider = settings_provider
         self.enabled = data_dir is not None
         folder = data_dir if data_dir is not None else Path("/nonexistent-kiwibro")
         self.pack = Pack(folder, base_url=base_url)
@@ -246,8 +248,13 @@ class Mind:
     def _legacy_active(self) -> bool:
         return bool(self.primary_reason()) and self._legacy_ready()
 
+    def user_enabled(self) -> bool:
+        return bool(self._settings_provider().get("kiwimind_enabled", True)) if self._settings_provider else True
+
     def reason(self) -> str:
         """Why the selected Kiwi Mind runtime cannot be used right now."""
+        if not self.user_enabled():
+            return "Turned off in Kiwibro."
         if self.native_mode:
             return self._candidate_reason()
         why = self.primary_reason()
@@ -387,8 +394,11 @@ class Mind:
         return status
 
     def describe(self) -> dict[str, Any]:
+        enabled = self.user_enabled()
         if self.native_mode:
             status = self._native_health()
+            if not enabled:
+                status.update(usable=False, reason="Turned off in Kiwibro.")
             pack = self.candidate_pack.describe()
             details: dict[str, Any] = {"vision": False}
             try:
@@ -411,7 +421,7 @@ class Mind:
                     adapter = model.pack_adapters[0]
                     details["task_adapter"] = {"tasks": list(adapter.tasks), "scale": adapter.scale}
             helper = self.helper()
-            return {**pack, **status, **details, "active": "candidate" if status["usable"] else None,
+            return {**pack, **status, **details, "user_enabled": enabled, "turned_off": not enabled, "active": "candidate" if status["usable"] else None,
                     "node": None, "rss_bytes": _rss(status["pid"]) if status["pid"] else None,
                     "download_bytes": NATIVE_RELEASE_BYTES if self.candidate_pack.base_url == HF_URL else None,
                     "helper": {"id": helper["id"], "name": helper.get("name") or helper["id"]} if helper else None,
@@ -421,7 +431,7 @@ class Mind:
         why = self.primary_reason()  # builds the parts for a pack that was put in place by hand
         legacy = self.legacy_pack.describe()
         using_legacy = bool(why) and legacy["ok"] and self.node()[0] is not None
-        reason = "" if using_legacy else why
+        reason = ("" if using_legacy else why) if enabled else "Turned off in Kiwibro."
         pack = legacy if using_legacy else self.pack.describe()
         host = (self.legacy_host if using_legacy else self.host).describe()
         engine = "wasm" if using_legacy else self.engine
@@ -429,6 +439,7 @@ class Mind:
         helper = self.helper()
         return {
             "usable": not reason,
+            "user_enabled": enabled, "turned_off": not enabled,
             "installed": pack["installed"],
             "version": pack["version"],
             "bytes": pack["bytes"],
@@ -451,6 +462,9 @@ class Mind:
         }
 
     def health(self) -> dict[str, Any]:
+        if not self.user_enabled():
+            status = self._native_health() if self.native_mode else {"running": False, "pid": None}
+            return {**status, "usable": False, "reason": "Turned off in Kiwibro."}
         if self.native_mode:
             return self._native_health()
         why = self.primary_reason()
@@ -469,6 +483,8 @@ class Mind:
 
     def start_background(self) -> None:
         """Start the host without making anyone wait, then read the shared start of a conversation into it."""
+        if not self.user_enabled():
+            return
         why = self._candidate_reason() if self.native_mode else self.primary_reason()
         if why:
             return

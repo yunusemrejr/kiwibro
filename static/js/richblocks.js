@@ -96,20 +96,18 @@ function htmlFrame(source, scripts) {
 }
 
 function htmlPanel(source) {
-  const expand = make(
-    "button",
-    { type: "button", class: "rich-expand", "aria-expanded": "false" },
-    "Expand",
-  );
-  const bar = make("div", { class: "rich-bar" });
+  const children = [htmlFrame(source, false)];
   if (SCRIPTED.test(source)) {
-    bar.append(
-      make("span", { class: "rich-note" }, "Scripts paused"),
-      make("button", { type: "button", class: "rich-run" }, "Run scripts"),
+    children.push(
+      make(
+        "div",
+        { class: "rich-bar" },
+        make("span", { class: "rich-note" }, "Scripts paused"),
+        make("button", { type: "button", class: "rich-run" }, "Run scripts"),
+      ),
     );
   }
-  bar.append(expand);
-  return make("div", { class: "rich-preview" }, htmlFrame(source, false), bar);
+  return make("div", { class: "rich-preview" }, ...children);
 }
 
 /** Reloads the preview with scripts allowed (still sandboxed and offline). */
@@ -161,10 +159,19 @@ function enhanceBlock(block) {
 
   const complete = isComplete(source, kind);
   const preview = kind === "svg" ? svgPanel(source) : htmlPanel(source);
+  const expand = make(
+    "button",
+    { type: "button", class: "rich-expand", "aria-expanded": "false" },
+    "Expand",
+  );
+  expand.hidden = !complete;
   preview.hidden = !complete;
   pre.hidden = complete;
   pre.before(preview);
   label.after(viewTabs(complete));
+  const copy = head.querySelector(".code-copy");
+  if (copy) copy.before(expand);
+  else head.append(expand);
 }
 
 /** Adds previews to the code blocks inside `container`. Safe to call twice. */
@@ -183,9 +190,11 @@ export function enhanceRendered(container) {
 function showView(block, view) {
   const preview = block.querySelector(":scope > .rich-preview");
   const pre = block.querySelector(":scope > pre");
+  const expand = block.querySelector(":scope > .code-head .rich-expand");
   const previewing = view === "preview";
   if (preview) preview.hidden = !previewing;
   if (pre) pre.hidden = previewing;
+  if (expand) expand.hidden = !previewing;
   for (const tab of block.querySelectorAll(":scope > .code-head .code-tab")) {
     tab.setAttribute("aria-pressed", String(tab.dataset.view === view));
   }
@@ -216,9 +225,15 @@ function problemLine(kind, detail, fromFile) {
 
 /** Shows what the page of this frame reported, once, in the bar under the preview. */
 function reportProblem(frame, kind, detail) {
-  const bar = frame.closest(".rich-preview")?.querySelector(".rich-bar");
+  const preview = frame.closest(".rich-preview");
   const line = problemLine(kind, detail, !frame.hasAttribute("srcdoc"));
-  if (!bar || !line || bar.querySelector(".rich-note.is-problem")) return;
+  if (!preview || !line) return;
+  let bar = preview.querySelector(".rich-bar");
+  if (!bar) {
+    bar = make("div", { class: "rich-bar" });
+    preview.append(bar);
+  }
+  if (bar.querySelector(".rich-note.is-problem")) return;
   bar.querySelector(".rich-note")?.remove();
   bar.prepend(make("span", { class: "rich-note is-problem", role: "status" }, line));
 }
@@ -232,7 +247,8 @@ window.addEventListener("message", (event) => {
 });
 
 function toggleExpand(button) {
-  const frame = button.closest(".rich-preview")?.querySelector(".rich-frame, .rich-image");
+  const scope = button.closest(".rich-preview") || button.closest(".code-block");
+  const frame = scope?.querySelector(".rich-frame, .rich-image");
   if (!frame) return;
   const expanded = !frame.classList.contains("is-expanded");
   frame.classList.toggle("is-expanded", expanded);

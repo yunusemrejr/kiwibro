@@ -217,6 +217,9 @@ class Readiness:
             job = self._current
         if job is None:
             return
+        if job.model is not None and job.model != model:
+            job.abort.set()
+            return
         same_model = job.model in (None, model)
         turn_tools_sig = _tools_sig(tools) if tools is not _UNSET else None
         tools_mismatch = (
@@ -291,7 +294,8 @@ class Readiness:
         if job.abort.is_set():
             return
         context = (info.get("loaded_config") or {}).get("context_length") or info.get("context")
-        prefix = self._prefix(model, job.conversation_id)
+        settings = getattr(self.llm, "_settings", lambda: {})()
+        prefix = None if settings.get("simple_mode") else self._prefix(model, job.conversation_id)
         if prefix is None:
             if own and info.get("engine") == NATIVE_FORMAT and os.environ.get("KIWIMIND_AUTOSTART", "1") != "0":
                 # Auto tool selection has no known prefix. Load the verified pack while the window opens.
@@ -343,6 +347,8 @@ class Readiness:
             log.info("warm-up for %s failed: %s", model, exc.message)
             if not job.abort.is_set():
                 self._set(phase="error", detail=exc.message)
+            return
+        if job.abort.is_set():
             return
         if model == KIWIMIND:  # the turn that follows keeps to the tool block and thinking switch read here
             inference.PREFIX_TRACKER.hold(model, tools, extra, self.llm.mind_server())

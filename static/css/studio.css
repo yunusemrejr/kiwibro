@@ -2043,3 +2043,84 @@ body {
     animation-duration: 0.01ms !important;
   }
 }
+
+/* Model routing uses the exact same .menu-item list, inset, and checkmark as the model rows below. */
+.menu-group-label {
+  padding: 6px 12px 3px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.menu-routing-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.menu-routing-option:disabled, .dock-switch:disabled { opacity: .5; cursor: not-allowed; }
+.menu-routing-option:focus-visible, .dock-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.model-pill-name.is-split { display: inline-flex; gap: 3px; min-width: 0; }
+.model-pill-main, .model-pill-helper { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.model-pill-helper { flex: 0 0 auto; }
+
+/* Single-row composer bar; Simple Mode collapses empty Kiwi Sense column & aligns composer to chat width. */
+.composer-bar { flex-wrap: nowrap; align-items: center; gap: 8px; }
+.composer-left { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.composer-right { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.composer-left > #simple-mode-toggle { order: 0; }
+.composer-left > #agent-toggle { order: 1; }
+.composer-left > #private-toggle { order: 2; color: var(--ink-2); }
+.composer-left > .attach-btn { order: 3; }
+.composer-left > .think-toggle { order: 4; }
+.composer-left > .dock-switch[hidden] { display: none; }
+body.is-simple-mode .sense-strip,
+body.is-simple-mode .marginalia,
+body.is-simple-mode .dock-spacer { display: none; }
+body.is-simple-mode .main:not(.is-desk-home) .ledger-shell,
+body.is-simple-mode .main:not(.is-desk-home) .dock-inner {
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+}
+body.is-simple-mode .main:not(.is-desk-home) .chat,
+body.is-simple-mode .main:not(.is-desk-home) .dock-composer-col {
+  margin: 0 auto;
+  width: 100%;
+  max-width: calc(var(--measure) + 72px);
+}
+body.is-simple-mode .main:not(.is-desk-home) .dock-composer-col .composer { width: 100%; max-width: 100%; }
+#simple-mode-toggle[aria-checked="true"] { color: var(--ink); font-weight: 500; }
+@media (max-width: 640px) {
+  .composer-bar { gap: 6px; }
+  .composer-left { gap: 6px; overflow-x: auto; scrollbar-width: none; }
+  .composer-left::-webkit-scrollbar { display: none; }
+  .composer-left .dock-switch { flex: 0 0 auto; }
+  .composer-left .dock-switch-label { font-size: 12px; }
+}
+
+.code-head .rich-expand {
+  margin-right: 4px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.code-head .rich-expand:hover { color: var(--ink); background: var(--surface); }
+.rich-preview {
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-top: 0;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  overflow: hidden;
+}
+.rich-preview .rich-frame {
+  border: 0;
+  border-radius: 0;
+  height: 260px;
+}
+.rich-preview .rich-frame.is-expanded { height: 540px; }
+.rich-svg { flex-direction: column; align-items: center; }
+.rich-svg .rich-image.is-expanded { max-height: none; }

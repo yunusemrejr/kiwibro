@@ -23,7 +23,7 @@ function seconds(ms) {
 export function statsLine(inference) {
   if (!inference) return "";
   const parts = [];
-  if (Number.isFinite(inference.ttft_ms)) parts.push(`${seconds(inference.ttft_ms)} to first token`);
+  if (Number.isFinite(inference.ttft_ms) && inference.ttft_ms >= 50) parts.push(`${seconds(inference.ttft_ms)} to first token`);
   if (Number.isFinite(inference.tokens_per_s)) parts.push(`${Math.round(inference.tokens_per_s)} tok/s`);
   if (inference.reuse_percent > 0) parts.push(`${inference.reuse_percent}% cached`);
   if (inference.thinking) parts.push("thought first");

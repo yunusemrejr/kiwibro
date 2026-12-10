@@ -70,6 +70,7 @@ const els = {
   composer: $("#composer"),
   input: $("#composer-input"),
   agentToggle: $("#agent-toggle"),
+  simpleModeToggle: $("#simple-mode-toggle"),
   privateToggle: $("#private-toggle"),
   contextRing: $("#context-ring"),
   contextText: $("#context-text"),
@@ -108,6 +109,7 @@ const state = {
   settings: null,
   models: [],
   currentModel: null,
+  lastHelperId: null,
   mind: undefined, // GET /api/mind: undefined while loading, null when unavailable
   online: true, // health.online: false when the computer has no internet
   conversations: [],
@@ -293,12 +295,12 @@ function renderOfflineState() {
 // What stands between the user and a first answer, if anything.
 function setupStep() {
   if (state.unreachable || !state.booted) return null;
-  if (!state.engineOk) {
+  if (!state.engineOk && !state.mind?.usable) {
     return state.engineMode === "attached"
       ? { text: "Check the model server", open: () => settingsSheet?.open() }
       : { text: "Set up the engine", open: () => modelsView?.open() };
   }
-  if (!state.models.length) return { text: "Get a model", open: () => modelsView?.open() };
+  if (!state.models.length && !state.mind?.usable) return { text: "Get a model", open: () => modelsView?.open() };
   return null;
 }
 
@@ -320,6 +322,7 @@ function renderHeaderModel() {
   const mind = state.mind?.usable ? state.mind : null;
   const helper = mind?.helper?.id ? mind.helper : null;
   const helperPart = helper ? modelLabel(helper.id) : "";
+  if (helper) state.lastHelperId = helper.id;
   const leads = Boolean(helper && state.settings?.helper_leads);
   let name = "Kiwibro";
   let tone = "idle";
@@ -337,7 +340,7 @@ function renderHeaderModel() {
   } else if (mind) {
     name = "Kiwi Mind";
     tone = "loaded";
-    title = "Kiwi Mind runs the chat";
+    title = "Kiwi Mind alone (one model)";
     if (helper && !state.engineOk) {
       tone = "warn";
       title = state.engineMode === "attached" ? "The model server isn't reachable" : "Kiwibro needs its engine";
@@ -367,8 +370,7 @@ function renderHeaderModel() {
     }
   }
 
-  const narrow = window.innerWidth <= 320;
-  if (helper && !narrow) {
+  if (mind && helper && !state.unreachable) {
     els.modelPillName.replaceChildren(
       el("span", {
         class: "model-pill-main",
@@ -377,22 +379,25 @@ function renderHeaderModel() {
       }),
       el("span", {
         class: "model-pill-helper",
-        style: "color:var(--ink-2);flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;min-width:0;",
-        text: leads ? "· leads" : `+ ${helperPart}`,
+        style: "color:var(--ink-2);flex:0 0 auto;overflow:hidden;text-overflow:ellipsis;min-width:0;",
+        text: leads ? "+ Kiwi Mind" : `+ ${helperPart}`,
       }),
     );
-  } else if (helper) {
+  } else if (mind && !helper && !state.unreachable) {
     els.modelPillName.replaceChildren(
-      el("span", {
-        class: "model-pill-main",
-        style: "flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;min-width:0;white-space:nowrap;",
-        text: helperPart,
-      }),
+      el("span", { class: "model-pill-main", text: name }),
+      el("span", { class: "model-pill-helper", style: "color:var(--ink-2);", text: "· only" }),
     );
+  } else if (state.mind?.turned_off && state.currentModel && !state.unreachable) {
+    els.modelPillName.replaceChildren(
+      el("span", { class: "model-pill-main", text: modelLabel(state.currentModel) }),
+      el("span", { class: "model-pill-helper", style: "color:var(--ink-2);", text: "· only" }),
+    );
+    title = `${state.currentModel} — Kiwi Mind off`;
   } else {
     els.modelPillName.textContent = name;
   }
-  els.modelPillName.classList.toggle("is-split", Boolean(helper && !narrow));
+  els.modelPillName.classList.toggle("is-split", Boolean((mind || (state.mind?.turned_off && state.currentModel)) && !state.unreachable));
   els.modelDot.dataset.tone = tone;
   els.modelPill.title = title;
   els.offlineNote.hidden = state.unreachable || state.online !== false;
@@ -403,13 +408,19 @@ function renderHeaderModel() {
 /* The model the user picked: the helper while Kiwi Mind runs, otherwise the current model. */
 function currentChoice() {
   if (state.mind?.usable) return state.mind.helper?.id || "none";
-  return state.currentModel;
+  if (state.currentModel && state.currentModel !== "kiwimind") return state.currentModel;
+  const fallback = state.settings?.model;
+  if (fallback && fallback !== "none" && fallback !== "kiwimind") return fallback;
+  return state.lastHelperId || state.models[0]?.id || null;
 }
 
 // Who wrote a reply, from the stream's `brain` event (server: mind/conductor.py).
 function brainLine(data) {
   if (data?.brain === "kiwimind") return data.skill ? `Kiwi Mind · ${data.skill}` : "Kiwi Mind";
-  if (data?.brain === "helper" && state.mind?.usable && data.name) return `${data.name} · helper`;
+  if (data?.brain === "helper" && state.mind?.usable && data.name) {
+    const role = data.lead || state.settings?.helper_leads ? "main" : "helper";
+    return `${modelLabel(data.name)} · ${role}`;
+  }
   return "";
 }
 
@@ -433,7 +444,7 @@ function buildModelMenu(menu) {
   const usable = Boolean(state.mind?.usable);
   const choice = currentChoice();
 
-  if (state.mind && state.mind.installed === false) {
+  if (state.mind && state.mind.installed === false && !state.mind.turned_off) {
     const get = el("button", { class: "menu-item menu-get", type: "button", role: "menuitem" }, [
       icon("cube"),
       el("span", { class: "menu-item-body" }, [el("span", { class: "menu-item-name", text: "Get Kiwi Mind" })]),
@@ -445,31 +456,81 @@ function buildModelMenu(menu) {
     menu.append(get, el("div", { class: "menu-sep" }));
   }
 
-  if (usable) {
-    const noneSelected = !choice || choice === "none";
-    const none = el(
-      "button",
-      {
-        class: `menu-item${noneSelected ? " is-selected" : ""}`,
+  if (state.mind?.installed || usable || state.mind?.turned_off) {
+    const mindOn = !state.mind?.turned_off && state.settings?.kiwimind_enabled !== false;
+    const activeHelper = (choice && choice !== "none" ? choice : state.lastHelperId) || state.models[0]?.id || "";
+    const helperName = activeHelper ? modelLabel(activeHelper) : "a helper";
+    const selected = !mindOn
+      ? "mind-off"
+      : !choice || choice === "none"
+        ? "mind-only"
+        : state.settings?.helper_leads
+          ? "helper-leads"
+          : "mind-leads";
+    const group = el("div", { class: "menu-routing-group", role: "radiogroup", "aria-label": "Model routing" });
+    const options = [
+      ["mind-leads", "Kiwi Mind leads", `${helperName} as helper`],
+      ["helper-leads", `${helperName} as main`, "Kiwi Mind as helper"],
+      ["mind-only", "Kiwi Mind only", "One model, no helper"],
+      ["mind-off", "Kiwi Mind off", `${helperName} only`],
+    ];
+    for (const [id, label, desc] of options) {
+      const needsModel = id !== "mind-only";
+      const unavailable = needsModel && !state.models.length;
+      const isSelected = id === selected;
+      const segment = el("button", {
+        class: `menu-item menu-routing-option${isSelected ? " is-selected" : ""}`,
         type: "button",
-        role: "menuitemradio",
-        "aria-checked": String(noneSelected),
-        "data-model-id": "none",
-      },
-      [
+        role: "radio",
+        "aria-checked": String(isSelected),
+        "data-routing": id,
+        disabled: unavailable,
+        title: unavailable ? "Download a model first" : `${label} — ${desc}`,
+      }, [
         el("span", { class: "menu-item-body" }, [
-          el("span", { class: "menu-item-name", text: "No helper" }),
-          el("span", { class: "menu-item-meta", text: "Kiwi Mind answers everything" }),
+          el("span", { class: "menu-item-name", text: label }),
+          el("span", { class: "menu-item-meta", text: desc }),
         ]),
-        el("span", { style: noneSelected ? "color:var(--ink);" : "" }, [icon("check", "menu-item-check")]),
-      ],
-    );
-    none.addEventListener("click", async () => {
-      closePopover({ restoreFocus: false });
-      const ok = await selectModel("none");
-      if (ok) focusComposerSoon();
+        isSelected ? icon("check", "icon-sm menu-check") : el("span", { class: "menu-check-spacer" }),
+      ]);
+      segment.addEventListener("click", async () => {
+        for (const button of group.querySelectorAll("button")) button.disabled = true;
+        try {
+          if (choice && choice !== "none") state.lastHelperId = choice;
+          if (id === "mind-off") {
+            const target = state.models.find((m) => m.id === state.lastHelperId)?.id || state.models[0]?.id;
+            if (target && choice === "none") await selectModel(target);
+            await patchSettingsAndSync({ kiwimind_enabled: false, helper_leads: false });
+          } else if (id === "mind-only") {
+            if (!mindOn) await patchSettingsAndSync({ kiwimind_enabled: true, helper_leads: false });
+            else if (state.settings?.helper_leads) await patchSettingsAndSync({ helper_leads: false });
+            if (currentChoice() !== "none") await selectModel("none");
+          } else {
+            const target = state.models.find((m) => m.id === state.lastHelperId)?.id || state.models[0]?.id;
+            if (!mindOn) await patchSettingsAndSync({ kiwimind_enabled: true, helper_leads: id === "helper-leads" });
+            if (target && currentChoice() !== target) await selectModel(target);
+            await patchSettingsAndSync({ helper_leads: id === "helper-leads" });
+          }
+        } catch (error) { toast(error?.message || "Couldn't change routing", { tone: "error" }); }
+        finally { if (menu.isConnected) rebuildModelMenu(menu); }
+      });
+      group.append(segment);
+    }
+    group.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+      const buttons = [...group.querySelectorAll("button:not(:disabled)")];
+      const index = buttons.indexOf(document.activeElement);
+      if (index < 0) return;
+      event.preventDefault();
+      const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+      buttons[(index + step + buttons.length) % buttons.length].focus();
     });
-    menu.append(none, el("div", { class: "menu-sep" }));
+    menu.append(
+      el("div", { class: "menu-group-label", text: "Routing" }),
+      group,
+      el("div", { class: "menu-sep" }),
+      el("div", { class: "menu-group-label", text: "Models" }),
+    );
   }
 
   if (!state.engineOk) {
@@ -523,59 +584,6 @@ function buildModelMenu(menu) {
     menu.append(el("div", { class: "menu-sep" }));
   }
 
-  if (usable) {
-    const hasHelper = Boolean(choice && choice !== "none");
-    const leading = hasHelper && Boolean(state.settings?.helper_leads);
-    const leadSwitch = el("span", {
-      class: "switch",
-      "aria-hidden": "true",
-      "aria-checked": String(leading),
-      style: "pointer-events:none;flex:none;",
-    });
-    const leadRow = el(
-      "button",
-      {
-        class: "menu-item menu-lead-toggle",
-        type: "button",
-        role: "menuitemcheckbox",
-        "aria-checked": String(leading),
-        "data-menu-key": "helper-leads",
-        disabled: !hasHelper,
-      },
-      [
-        el("span", { class: "menu-item-body" }, [
-          el("span", { class: "menu-item-name", text: "Helper leads" }),
-          el("span", {
-            class: "menu-item-meta",
-            text: !hasHelper
-              ? "Pick a helper first"
-              : leading
-                ? "Helper answers; Kiwi Mind backs up"
-                : "Kiwi Mind answers; helper backs up",
-          }),
-        ]),
-        leadSwitch,
-      ],
-    );
-    leadRow.addEventListener("click", async () => {
-      if (!hasHelper) return;
-      const next = !Boolean(state.settings?.helper_leads);
-      leadRow.disabled = true;
-      try {
-        await patchSettingsAndSync({ helper_leads: next });
-        if (menu.isConnected) rebuildModelMenu(menu);
-        toast(
-          next ? `${modelLabel(choice)} now leads the chat` : "Kiwi Mind leads the chat again",
-          { iconName: "cube" },
-        );
-      } catch (error) {
-        leadRow.disabled = false;
-        toast(error?.message || "Couldn't update helper setting", { tone: "error", iconName: "alert" });
-      }
-    });
-    menu.append(leadRow, el("div", { class: "menu-sep" }));
-  }
-
   const manage = el("button", { class: "menu-item menu-manage", type: "button", role: "menuitem" }, [
     el("span", { class: "menu-item-body" }, [el("span", { class: "menu-item-name", text: "Get or remove models" })]),
   ]);
@@ -592,7 +600,7 @@ function modelMenuSignature() {
   const choice = currentChoice() || "";
   const leads = Boolean(state.settings?.helper_leads);
   const modelsKey = state.models.map((m) => `${m.id}:${m.state}:${m.size_bytes || 0}`).join(",");
-  return `${usable}|${installed}|${choice}|${leads}|${state.engineOk}|${state.engineError || ""}|${modelsKey}`;
+  return `${usable}|${installed}|${state.mind?.turned_off}|${choice}|${leads}|${state.engineOk}|${state.engineError || ""}|${modelsKey}`;
 }
 
 // Rebuilds an open menu with fresh data and keeps the keyboard focus on the same row.
@@ -602,12 +610,12 @@ function rebuildModelMenu(menu) {
   buildModelMenu(menu);
   repositionPopover();
   if (!active) return;
-  const rows = $$(".menu-item", menu);
+  const rows = $$(".menu-item, .menu-routing-option", menu);
   (rows.find((row) => menuRowKey(row) === key) || rows[0])?.focus({ preventScroll: true });
 }
 
 function menuRowKey(row) {
-  return row.dataset.modelId || row.dataset.menuKey || (row.classList.contains("menu-manage") ? "manage" : "get");
+  return row.dataset.modelId || row.dataset.menuKey || row.dataset.routing || (row.classList.contains("menu-manage") ? "manage" : "get");
 }
 
 function moveMenuFocus(event) {
@@ -716,6 +724,7 @@ async function selectModel(id) {
   }
   try {
     const result = await api.selectModel(id);
+    if (id !== "none") state.lastHelperId = id;
     state.currentModel = result.current || id;
     if (state.settings) state.settings.model = state.currentModel;
     if (state.mind) {
@@ -755,6 +764,7 @@ async function refreshMind() {
     if (state.mind === undefined) state.mind = null;
   }
   renderHeaderModel();
+  updateComposerState();
   howView?.refreshIfOpen();
 }
 
@@ -1220,19 +1230,20 @@ function newChat() {
 /* -------------------------------------------------------------------------- */
 
 function composerReady() {
-  return !state.unreachable && state.engineOk && state.models.length > 0;
+  return !state.unreachable && (Boolean(state.mind?.usable) || (state.engineOk && state.models.length > 0));
 }
 
 function updateComposerState() {
   const ready = composerReady();
   els.composer.classList.toggle("is-disabled", !ready);
   els.input.disabled = !ready;
-  els.agentToggle.disabled = !state.settings;
+  els.agentToggle.disabled = !state.settings || Boolean(state.settings.simple_mode);
+  els.simpleModeToggle.disabled = !state.settings;
 
   let hint = "";
   if (state.unreachable) hint = "Can't reach the Kiwibro server. Is it running?";
-  else if (!state.engineOk) hint = state.engineMode === "attached" ? "The model server isn't reachable. Check Settings → Models." : "No engine yet. Open Models to install it.";
-  else if (!state.models.length) hint = "No models yet. Open Models to download one.";
+  else if (!state.engineOk && !state.mind?.usable) hint = state.engineMode === "attached" ? "The model server isn't reachable. Check Settings → Models." : "No engine yet. Open Models to install it.";
+  else if (!state.models.length && !state.mind?.usable) hint = "No models yet. Open Models to download one.";
 
   els.dockHint.hidden = !hint;
   if (hint) els.dockHintText.textContent = hint;
@@ -1703,7 +1714,7 @@ async function togglePrivate() {
 }
 
 async function toggleAgent() {
-  if (!state.settings) return;
+  if (!state.settings || state.settings.simple_mode) return;
   const next = state.settings.agent_enabled === false;
   els.agentToggle.setAttribute("aria-checked", String(next));
   try {
@@ -1723,6 +1734,11 @@ async function patchSettingsAndSync(patch) {
   const data = await api.patchSettings(patch);
   const next = data?.settings || { ...(state.settings || {}), ...patch };
   state.settings = next;
+  if (data?.mind) state.mind = data.mind;
+  if (!state.mind?.usable && next.model && next.model !== "none" && next.model !== "kiwimind") {
+    state.currentModel = next.model;
+  }
+  if (data?.readiness) applyReadiness(data.readiness);
   if (data?.data_dir) state.dataDir = data.data_dir;
   if (next.workspace) state.workspace = next.workspace;
   if ("workspace" in patch || "workspace_mode" in patch) showFiles.refresh(); // the badge of a new chat follows them
@@ -1739,15 +1755,35 @@ async function patchSettingsAndSync(patch) {
       updateComposerState();
     }
   }
-  if ("helper_leads" in patch) renderHeaderModel();
+  if ("kiwimind_enabled" in patch) {
+    await refreshMind();
+    if (!state.mind?.usable) {
+      const chosen = next.model && next.model !== "none" && next.model !== "kiwimind"
+        ? next.model
+        : state.lastHelperId || state.models[0]?.id || null;
+      if (chosen) state.currentModel = chosen;
+    }
+    updateComposerState();
+  }
+  if ("simple_mode" in patch || "kiwimind_enabled" in patch || "helper_leads" in patch) {
+    renderHeaderModel();
+    modelsView?.refreshIfOpen();
+  }
   watchReadiness(); // prompt-shaping settings re-warm the model
   return next;
 }
 
 function applySettingsUI() {
   const agentEnabled = state.settings?.agent_enabled !== false;
-  els.agentToggle.setAttribute("aria-checked", String(agentEnabled));
-  els.agentToggle.title = agentEnabled
+  const simple = Boolean(state.settings?.simple_mode);
+  document.body.classList.toggle("is-simple-mode", simple);
+  els.simpleModeToggle.setAttribute("aria-checked", String(simple));
+  els.agentToggle.hidden = simple;
+  els.agentToggle.disabled = !state.settings || simple;
+  els.agentToggle.setAttribute("aria-disabled", String(els.agentToggle.disabled));
+  els.agentToggle.setAttribute("aria-checked", String(agentEnabled && !simple));
+  if (!state.streaming) els.input.placeholder = "Ask Kiwibro…";
+  els.agentToggle.title = simple ? "Off in Simple Mode (no computer use or web search)" : agentEnabled
     ? "Agent mode — tools and memory"
     : "Agent mode is off — tools disabled";
   inferenceUI.applySettings(state.settings);
@@ -2087,6 +2123,13 @@ function initComposer() {
   });
 
   els.agentToggle.addEventListener("click", toggleAgent);
+  els.simpleModeToggle.addEventListener("click", async () => {
+    if (!state.settings) return;
+    els.simpleModeToggle.disabled = true;
+    try { await patchSettingsAndSync({ simple_mode: !state.settings.simple_mode }); }
+    catch (error) { toast(error?.message || "Couldn't change Simple Mode", { tone: "error" }); }
+    finally { els.simpleModeToggle.disabled = !state.settings; }
+  });
   els.privateToggle.addEventListener("click", togglePrivate);
   els.stopBtn.addEventListener("click", stopStreaming);
   autosize();

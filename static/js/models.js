@@ -408,7 +408,7 @@ export function createModelsView({ dialog, api, getState, actions }) {
       const expert = mind[key];
       return [expert?.ok, expert?.running, expert?.download?.state];
     });
-    return JSON.stringify([mind.active, mind.usable, mind.installed, mind.reason, mind.engine, mind.bytes,
+    return JSON.stringify([mind.active, mind.usable, mind.installed, mind.turned_off, mind.reason, mind.engine, mind.bytes,
       mind.download_bytes, mind.download?.state, experts]);
   }
 
@@ -445,7 +445,16 @@ export function createModelsView({ dialog, api, getState, actions }) {
       el("div", { class: "panel-title", text: "Kiwi Mind" }),
       el("p", { class: "mdl-text", text: MIND_SENTENCE }),
     ];
-    if (mind.usable) {
+    if (mind.turned_off) {
+      children.push(el("p", { class: "mdl-text", text: "Turned off" }));
+      children.push(el("div", { class: "mdl-actions mdl-mind-actions" }, [
+        actionButton("Turn on", "btn btn-primary", async (button) => {
+          if (await attempt(button, () => actions.patchSettings({ kiwimind_enabled: true }))) {
+            setMind(await loadMind());
+          }
+        }),
+      ]));
+    } else if (mind.usable) {
       children.push(mindFacts(mind));
       if (mind.active === "legacy") {
         children.push(el("p", { class: "mdl-text", text: "The legacy Qwen expert is available to answer chats." }));

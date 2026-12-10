@@ -51,7 +51,7 @@ def error_body(code: str, message: str) -> dict[str, Any]:
 
 # Settings that change the prompt prefix (message 0 or the tool list), or which model gets it: a change re-warms.
 PREFIX_SETTINGS = frozenset({
-    "helper_leads", "user_name", "workspace", "agent_enabled", "tool_profile", "reasoning",
+    "helper_leads", "simple_mode", "kiwimind_enabled", "user_name", "workspace", "agent_enabled", "tool_profile", "reasoning",
     "autonomy", "direct_runtime", "direct_models_dir", "direct_threads", "direct_gpu",
 })
 # Settings that change how the engine launches llama.cpp: running servers restart.
@@ -336,6 +336,8 @@ def select_model() -> Response:
         raise ApiError("bad_request", "id is required", 400)
     model_id = model_id.strip()
     mind = _mind(svc)
+    if model_id == "none" and mind is not None and not mind.user_enabled() and mind.describe().get("installed"):
+        svc.db.set_setting("kiwimind_enabled", True)
     mind_usable = mind is not None and mind.usable()
     if model_id == "none" and mind_usable:  # Kiwi Mind alone, no helper model
         from .mind import KIWIMIND
@@ -944,6 +946,14 @@ def patch_settings() -> Response:
         raise ApiError("bad_request", str(exc), 400) from None
     if not cleaned:
         raise ApiError("bad_request", "nothing to update", 400)
+    if "kiwimind_enabled" in cleaned and not cleaned["kiwimind_enabled"]:
+        target_model = cleaned.get("model", current.get("model"))
+        if target_model in (None, "", "none"):
+            ok, models, _error = svc.llm.models_status()
+            selected = svc.llm.pick_model(models) if ok and models else None
+            if not selected:
+                raise ApiError("no_model", "Install or connect a chat model before turning Kiwi Mind off.", 400)
+            cleaned["model"] = selected
     changed = {key for key in cleaned if current.get(key) != cleaned[key]}
     svc.db.patch_settings(cleaned)
     if changed & DIRECT_LAUNCH_SETTINGS:
@@ -953,10 +963,27 @@ def patch_settings() -> Response:
             Path(cleaned["workspace"]).mkdir(parents=True, exist_ok=True)
         except OSError:  # validation already created it
             pass
-    if any(current.get(key) != cleaned[key] for key in cleaned if key in PREFIX_SETTINGS):
-        svc.agent.readiness.invalidate()
-        _prepare_model(svc)
-    return jsonify({"ok": True, "settings": public_settings(svc.settings_provider())})
+    readiness = svc.agent.readiness
+    mind = _mind(svc) if changed & {"kiwimind_enabled", "helper_leads", "simple_mode"} else None
+    if changed & {"kiwimind_enabled", "helper_leads", "simple_mode"}:
+        readiness.abort_current()
+    if "kiwimind_enabled" in changed:
+        if cleaned["kiwimind_enabled"]:
+            svc.agent.cancel_mind_unload()
+        else:
+            svc.agent.unload_mind_when_idle()
+    if changed & PREFIX_SETTINGS:
+        readiness.invalidate()
+        helper = svc.settings_provider().get("model")
+        if "helper_leads" in changed and cleaned["helper_leads"] and helper not in (None, "", "none"):
+            _prepare_model(svc, helper)
+        else:
+            _prepare_model(svc)
+    response = {"ok": True, "settings": public_settings(svc.settings_provider())}
+    if set(cleaned) & {"kiwimind_enabled", "helper_leads", "simple_mode", "model"}:
+        mind = mind if mind is not None else _mind(svc)
+        response.update(mind=mind.describe() if mind else None, readiness=readiness.status())
+    return jsonify(response)
 
 
 # --- workspace --------------------------------------------------------------

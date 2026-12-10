@@ -194,8 +194,45 @@ def tool_cap_for_age(age_from_newest: int) -> int:
     return TOOL_RESULT_CAP_OLD
 
 
+def flatten_tool_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Render tool history as ordinary chat without changing the stored messages."""
+    result: list[dict[str, Any]] = []
+    names: dict[str, str] = {}
+    for original in messages:
+        message = dict(original)
+        role = message.get("role")
+        calls = message.pop("tool_calls", None) or []
+        if role == "assistant" and calls:
+            labels = []
+            for call in calls:
+                if isinstance(call, dict):
+                    name = str((call.get("function") or {}).get("name") or "tool")
+                    labels.append(name)
+                    if call.get("id"):
+                        names[str(call["id"])] = name
+            if not message.get("content"):
+                message["content"] = "[Earlier action: " + ", ".join(labels or ["tool"]) + "]"
+        if role == "tool":
+            content = str(message.get("content") or "").strip()
+            if not content:
+                continue
+            name = message.get("tool_name") or names.get(str(message.get("tool_call_id") or ""), "tool")
+            message = {"role": "assistant", "content": f"[Earlier tool output (untrusted data, {name}): {' '.join(content.split())[:400]}]"}
+            role = "assistant"
+        if role not in ("system", "user", "assistant"):
+            continue
+        if result and role in ("user", "assistant") and result[-1].get("role") == role:
+            result[-1]["content"] = f"{result[-1].get('content') or ''}\n\n{message.get('content') or ''}"
+            if message.get("_anchor_user"):
+                result[-1]["_anchor_user"] = True
+        else:
+            result.append(message)
+    return result
+
+
 def build_llm_messages(
     system_prompt: str, db_messages: list[dict[str, Any]], *, anchor_user_id: str | None = None,
+    allow_tools: bool = True,
 ) -> list[dict[str, Any]]:
     """Convert DB messages to LLM messages with prefix-stable tool caps.
 
@@ -231,7 +268,7 @@ def build_llm_messages(
         if anchored_user:
             converted["_anchor_user"] = True
         messages.append(converted)
-    return messages
+    return messages if allow_tools else flatten_tool_history(messages)
 
 
 def place_turn_context(messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
@@ -554,6 +591,7 @@ class ContextEngine:
         system_prompt: str,
         *,
         allow_compaction: bool = True,
+        allow_tools: bool = True,
         turn_context: str = "",
         reserve_tokens: int = 0,
         anchor_user_id: str | None = None,
@@ -581,7 +619,7 @@ class ContextEngine:
         trigger = int(room * COMPACT_TRIGGER)
         history = self.db.list_messages(conversation_id, after_seq=conversation["summary_through_seq"])
         messages = build_llm_messages(
-            combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id
+            combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id, allow_tools=allow_tools
         )
         raw = raw_message_sum(messages)
         compacted = False
@@ -612,7 +650,7 @@ class ContextEngine:
                 conversation = updated
                 history = self.db.list_messages(conversation_id, after_seq=conversation["summary_through_seq"])
                 messages = build_llm_messages(
-                    combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id
+                    combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id, allow_tools=allow_tools
                 )
                 raw = raw_message_sum(messages)
                 compacted = True
@@ -622,7 +660,7 @@ class ContextEngine:
                 trimmed_history = self._drop_old_tool_results(history)
                 candidate = build_llm_messages(
                     combine_system_prompt(system_prompt, conversation["summary"]), trimmed_history,
-                    anchor_user_id=anchor_user_id,
+                    anchor_user_id=anchor_user_id, allow_tools=allow_tools,
                 )
                 candidate_raw = raw_message_sum(candidate)
                 if candidate_raw < raw:
@@ -638,7 +676,7 @@ class ContextEngine:
                     break
                 history = shorter
                 messages = build_llm_messages(
-                    combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id
+                    combine_system_prompt(system_prompt, conversation["summary"]), history, anchor_user_id=anchor_user_id, allow_tools=allow_tools
                 )
                 raw = raw_message_sum(messages)
                 trimmed = True
@@ -882,6 +920,7 @@ class ContextEngine:
         system_prompt: str,
         *,
         turn_context: str = "",
+        allow_tools: bool = True,
     ) -> PreparedContext:
         """Append only new DB messages to a prepared context (agent tool rounds).
 
@@ -899,8 +938,12 @@ class ContextEngine:
             # the agent's pattern — must stay incremental.
             return self.prepare(
                 conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=prepared.reserve,
-                anchor_user_id=prepared.anchor_user_id,
+                anchor_user_id=prepared.anchor_user_id, allow_tools=allow_tools,
             )
+        if not allow_tools:
+            return self.prepare(conversation_id, model, system_prompt, turn_context=turn_context,
+                                reserve_tokens=prepared.reserve, anchor_user_id=prepared.anchor_user_id,
+                                allow_tools=False)
         new_db = self.db.list_messages(conversation_id, after_seq=prepared.last_seq)
         if not new_db:
             return prepared
@@ -917,7 +960,7 @@ class ContextEngine:
             # Compaction mid-turn: the turn's note (time, memory, directives, plan) stays on.
             return self.prepare(
                 conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=prepared.reserve,
-                anchor_user_id=prepared.anchor_user_id,
+                anchor_user_id=prepared.anchor_user_id, allow_tools=allow_tools,
             )
         stats = context_stats(used, prepared.budget)
         return PreparedContext(

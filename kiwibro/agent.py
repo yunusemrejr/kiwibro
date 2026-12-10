@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import logging
 import os
@@ -581,6 +582,8 @@ class Turn:
     stream_tail: str = ""  # last streamed text of this request (degeneration guard)
     loop_checked: int = 0  # stream_tail growth since the last (costlier) loop check
     tool_rounds: int = 0
+    simple_mode: bool = False
+    consecutive_dup_rounds: int = 0
     steering_notes: list[str] = field(default_factory=list)
     steering_received: bool = False
     attachments: list[dict[str, Any]] = field(default_factory=list)
@@ -699,7 +702,9 @@ class AgentManager:
         self.data_dir = Path(db.path).resolve().parent  # checkpoints + document library live here
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        self._mind_lifecycle_lock = threading.Lock()
         self._turns: dict[str, Turn] = {}
+        self._pending_mind_unload = False
         self._thinking: dict[str, bool] = {}  # conversation id -> last turn's thinking decision
         self._approvals: dict[str, Approval] = {}
         self._approvals_guard = threading.Lock()
@@ -718,6 +723,39 @@ class AgentManager:
         self._chat_allowed: dict[str, set[str]] = {}
 
     # --- lifecycle ---------------------------------------------------------
+
+    def _unload_mind(self) -> None:
+        with self._mind_lifecycle_lock:
+            with self._locks_guard:
+                if self._turns:
+                    self._pending_mind_unload = True
+                    return
+            try:
+                mind = self.llm.mind()
+                if not mind.user_enabled():
+                    if mind.native_mode:
+                        from .mind.native_generic import NATIVE_MODEL
+                        self.llm.direct_engine().unload(NATIVE_MODEL)
+                    else:
+                        mind.host.stop()
+                        mind.legacy_host.stop()
+            except Exception:
+                log.exception("Kiwi Mind unload failed")
+
+    def cancel_mind_unload(self) -> None:
+        with self._mind_lifecycle_lock:
+            with self._locks_guard:
+                self._pending_mind_unload = False
+
+    def unload_mind_when_idle(self) -> bool:
+        """Unload Kiwi Mind now if no turn is active, else defer until the last turn finishes."""
+        with self._locks_guard:
+            if self._turns:
+                self._pending_mind_unload = True
+                return False
+            self._pending_mind_unload = False
+        self._unload_mind()
+        return True
 
     def _lock_for(self, conversation_id: str) -> threading.Lock:
         with self._locks_guard:
@@ -929,20 +967,27 @@ class AgentManager:
         with self._approvals_guard:
             for approval_id in turn.approval_ids:
                 self._approvals.pop(approval_id, None)
+        unload_now = False
         with self._locks_guard:
             self._turns.pop(turn.conversation_id, None)
+            if not self._turns and self._pending_mind_unload:
+                self._pending_mind_unload = False
+                unload_now = True
             lock = self._locks.get(turn.conversation_id)
             # Keep each chat's lock object so callers that already hold a reference use the same lock.
             self._turn_activity_at = time.monotonic()
             turn.finished = True
             if lock is not None and lock.locked():
                 lock.release()
+        if unload_now:
+            self._unload_mind()
         if turn.terminal is not None:
             turn.queue.put(turn.terminal)
         turn.queue.put(None)
 
     def _execute(self, turn: Turn) -> None:
         settings = self._settings()
+        turn.simple_mode = bool(settings.get("simple_mode", False))
         conversation = self.db.get_conversation(turn.conversation_id)
         if conversation is None:
             raise ConversationNotFound(turn.conversation_id)
@@ -960,7 +1005,7 @@ class AgentManager:
         turn.safety["user_message"] = turn.message  # lets safety tell user-asked folder switches apart
         self._raise_if_aborted(turn)
 
-        if not turn.attachments and preview.show_request(turn.message) is not None:
+        if not turn.simple_mode and not turn.attachments and preview.show_request(turn.message) is not None:
             shown = preview.requested_reply(
                 turn.message, self._workspace(turn.conversation_id), self._messages_before(turn, limit=64),
             )
@@ -970,7 +1015,10 @@ class AgentManager:
                 return
 
         try:
-            model = self.llm.resolve_model(turn.requested_model)
+            requested = turn.requested_model
+            if requested == KIWIMIND and not self.llm.mind().usable():
+                requested = None
+            model = self.llm.resolve_model(requested)
         except LLMError as exc:
             self._emit_meta(turn, conversation, settings, model=None)
             raise exc
@@ -985,9 +1033,10 @@ class AgentManager:
             return
         if self._english_only(turn, conversation, settings, model):
             return
-        turn.reading = self._read_message(turn, settings)
-        turn.reaction = self._read_reaction(turn, settings)
-        turn.visual_brief = self._visual_brief(turn)
+        if not turn.simple_mode:
+            turn.reading = self._read_message(turn, settings)
+            turn.reaction = self._read_reaction(turn, settings)
+            turn.visual_brief = self._visual_brief(turn)
         if settings.get("helper_leads"):
             self._helper_leads(turn, "the user set the helper to lead", chosen=True)
             model = turn.model
@@ -1016,7 +1065,7 @@ class AgentManager:
         # One profile-sized set, identical for every turn and conversation: the tool list
         # renders ahead of all messages, so any change re-prefills them. Its tokens are
         # reserved in the budget so compaction starts before the window overflows.
-        turn.plan = self._plan_for(turn, settings)
+        turn.plan = None if turn.simple_mode else self._plan_for(turn, settings)
         tool_list = self._tool_list(model, settings, model_info, turn=turn)
         literal_field = None
         if (_native_mind(model, model_info) and settings.get("tool_profile") in (None, "auto")
@@ -1030,15 +1079,20 @@ class AgentManager:
         turn.reserve = 0 if literal_field else self._tool_tokens(model, tool_list, model_info)
         if turn.direct_image:
             turn.reserve += DIRECT_IMAGE_TOKENS
-        self._page_long_message(turn, user_message, model)
-        turn.questions = plan.questions(turn.message) if turn.plan is None else []
-        turn.worked = self._worked(turn)
-        captured = self._capture_memory(turn, settings)
+        if not turn.simple_mode:
+            self._page_long_message(turn, user_message, model)
+        turn.questions = plan.questions(turn.message) if turn.plan is None and not turn.simple_mode else []
+        turn.worked = () if turn.simple_mode else self._worked(turn)
+        captured = {} if turn.simple_mode else self._capture_memory(turn, settings)
+        text_mode = (not turn.simple_mode and bool(settings.get("agent_enabled", True))
+                     and not (model_info or {}).get("tools", False))
+        allow_tools = bool(tool_list or text_mode)
         turn_context = self._turn_context(turn, settings)
         turn.system_prompt, turn.turn_context = system_prompt, turn_context
         prepared = self.context.prepare(
             turn.conversation_id, model, system_prompt, turn_context=turn_context, reserve_tokens=turn.reserve,
             allow_compaction=literal_field is None, anchor_user_id=turn.user_message_id if turn.direct_image else None,
+            allow_tools=allow_tools,
         )
         # meta is contractually the first SSE event; context follows it.
         if turn.attachments:
@@ -1052,30 +1106,32 @@ class AgentManager:
         if any(captured.values()):
             turn.emit("memory", captured)
         self._raise_if_aborted(turn)
-        turn.facts = self._facts(turn, settings, tool_list, model_info, captured, prepared)
+        if not turn.simple_mode:
+            turn.facts = self._facts(turn, settings, tool_list, model_info, captured, prepared)
 
         model_info = model_info or {}
         turn.page_limit = library.page_limit(prepared.budget)
         # Models without native tool calling use the text protocol: tools are
         # described in message 0 and calls are parsed from the reply text.
-        text_mode = bool(settings.get("agent_enabled", True)) and not model_info.get("tools", False)
         try:
             max_rounds = int(settings.get("max_tool_rounds") or config.MAX_TOOL_ROUNDS)
         except (TypeError, ValueError):
             max_rounds = config.MAX_TOOL_ROUNDS
         max_rounds = max(config.TOOL_ROUNDS_RANGE[0], min(max_rounds, config.TOOL_ROUNDS_RANGE[1]))
-        if turn.goal:  # a goal keeps working: the top of the allowed range
+        if turn.simple_mode:
+            max_rounds = 1
+        elif turn.goal:  # a goal keeps working: the top of the allowed range
             max_rounds = config.TOOL_ROUNDS_RANGE[1]
 
-        answered = self._answer_first(turn, model)
-        scene = self._scene_first(turn, model, native=_native_mind(model, model_info)) if not answered else False
-        browsed = self._browser_first(turn) if not (answered or scene) else False
-        looked = self._look_first(turn, settings) if not (answered or scene or browsed) else False
+        answered = self._answer_first(turn, model) if not turn.simple_mode else False
+        scene = self._scene_first(turn, model, native=_native_mind(model, model_info)) if not (answered or turn.simple_mode) else False
+        browsed = self._browser_first(turn) if not (answered or scene or turn.simple_mode) else False
+        looked = self._look_first(turn, settings) if not (answered or scene or browsed or turn.simple_mode) else False
         # A question the computer answers is never also a web search: "today" in a question about the
         # user's own disk is no reason to search the web.
-        searched = self._search_first(turn, settings) if not (answered or scene or browsed or looked) else False
+        searched = self._search_first(turn, settings) if not (answered or scene or browsed or looked or turn.simple_mode) else False
         read = False
-        if not (answered or scene or browsed or looked or searched):
+        if not (turn.simple_mode or answered or scene or browsed or looked or searched):
             read = (self._native_read_first(turn, settings, model_info, tool_list, literal_field=literal_field)
                     or self._native_repo_first(turn, model_info, tool_list))
         if answered or scene or searched or looked or browsed or read:
@@ -1085,12 +1141,12 @@ class AgentManager:
                 self._close_plan(turn, model)
             elif not literal_field and not (read and turn.prompt_changed):
                 prepared = self.context.extend(prepared, turn.conversation_id, model, system_prompt,
-                                               turn_context=turn_context)
+                                               turn_context=turn_context, allow_tools=bool(tool_list or text_mode))
                 self._emit_context(turn, prepared)
         if literal_field and max_rounds and not turn.prompt_changed:
             turn.reserve = self._tool_tokens(model, tool_list, model_info)
             prepared = self.context.prepare(turn.conversation_id, model, system_prompt, turn_context=turn_context,
-                                            reserve_tokens=turn.reserve)
+                                            reserve_tokens=turn.reserve, allow_tools=bool(tool_list or text_mode))
             self._emit_context(turn, prepared)
 
         if max_rounds and self.readiness is not None:
@@ -1101,17 +1157,16 @@ class AgentManager:
             )
             self._raise_if_aborted(turn)
 
-        if max_rounds and not (answered or scene or browsed or looked or searched or read):
+        if max_rounds and not (turn.simple_mode or answered or scene or browsed or looked or searched or read):
             visual = self._native_visual_first(turn, model, prepared, tool_list)
             if visual == "ended":
                 max_rounds = 0
                 self._close_plan(turn, model)
             elif visual and not turn.prompt_changed:
                 prepared = self.context.extend(prepared, turn.conversation_id, model, system_prompt,
-                                               turn_context=turn_context)
+                                               turn_context=turn_context, allow_tools=bool(tool_list or text_mode))
                 self._emit_context(turn, prepared)
 
-        render_requested = _RENDER_REQUEST.search(_CODE_FENCES.sub("", turn.message))
         for round_index in range(max_rounds):
             self._raise_if_aborted(turn)
             if round_index > 0:
@@ -1122,7 +1177,7 @@ class AgentManager:
                 # Append only the new assistant/tool messages; extend() falls
                 # back to a full prepare if the compaction trigger is crossed.
                 prepared = self.context.extend(
-                    prepared, turn.conversation_id, model, system_prompt, turn_context=turn_context
+                    prepared, turn.conversation_id, model, system_prompt, turn_context=turn_context, allow_tools=bool(tool_list or text_mode)
                 )
                 self._emit_context(turn, prepared)
             dependency_review = ""
@@ -1141,7 +1196,7 @@ class AgentManager:
                         model, system_prompt, tool_list, text_mode, prepared = self._state_for(turn)
                     else:
                         prepared = self.context.extend(prepared, turn.conversation_id, model, system_prompt,
-                                                       turn_context=turn_context)
+                                                       turn_context=turn_context, allow_tools=bool(tool_list or text_mode))
                         self._emit_context(turn, prepared)
                 else:
                     dependency_review = (
@@ -1192,17 +1247,20 @@ class AgentManager:
                 len(result.content),
                 len(result.tool_calls),
             )
+            if turn.simple_mode:
+                result.tool_calls = []
             if result.tools_disabled:
                 tool_list = None
-            self._act_instead(turn, result)
-            result = self._steer_reply(turn, model, prepared, tool_list, round_index, result, text_mode)
-            result = self._from_memory(turn, model, prepared, round_index, result, text_mode)
-            result = self._not_said_before(turn, model, prepared, round_index, result, text_mode)
-            result = self._ground_reply(turn, model, prepared, tool_list, round_index, result, text_mode)
-            self._shape_reply(turn, result)
-            self._honest_reply(turn, result)
-            if not result.tool_calls and result.finish_reason not in ("length", "degenerate", "overthinking"):
-                self._act_instead(turn, result, written_note=True)
+            if not turn.simple_mode:
+                self._act_instead(turn, result)
+                result = self._steer_reply(turn, model, prepared, tool_list, round_index, result, text_mode)
+                result = self._from_memory(turn, model, prepared, round_index, result, text_mode)
+                result = self._not_said_before(turn, model, prepared, round_index, result, text_mode)
+                result = self._ground_reply(turn, model, prepared, tool_list, round_index, result, text_mode)
+                self._shape_reply(turn, result)
+                self._honest_reply(turn, result)
+                if not result.tool_calls and result.finish_reason not in ("length", "degenerate", "overthinking"):
+                    self._act_instead(turn, result, written_note=True)
             self._record_usage(turn, result, prepared)
             assistant_message = None
             if result.content or result.reasoning or result.tool_calls or spoken:
@@ -1254,7 +1312,8 @@ class AgentManager:
             turn.text_calls = result.text_calls
             refused_before = turn.truncated_writes
             written_html: set[str] | None = (
-                set() if native and round_index < max_rounds - 1 and render_requested
+                set() if native and not turn.simple_mode and round_index < max_rounds - 1
+                and not _RENDER_REFUSAL.search(turn.message)
                 else None
             )
             if native and turn.repo_scope is not None:
@@ -1266,6 +1325,14 @@ class AgentManager:
             outcomes = self._handle_tool_calls(turn, result.tool_calls, settings, recover_reads=native,
                                                written_html=written_html)
             self._raise_if_aborted(turn)
+            if outcomes and all((outcome.meta or {}).get("duplicate_refused") for outcome in outcomes):
+                turn.consecutive_dup_rounds += 1
+            else:
+                turn.consecutive_dup_rounds = 0
+            if turn.consecutive_dup_rounds >= 2:
+                self._answer_anyway(turn, model, prepared, None, text_mode=False)
+                self._close_plan(turn, model)
+                break
             if native and outcomes and all((outcome.meta or {}).get("repeated_missing_read") for outcome in outcomes):
                 self._say(turn, model, "I stopped after the read retried a path that the workspace reported missing.",
                           {"checked_by_kiwibro": True}, "missing_read")
@@ -1355,7 +1422,8 @@ class AgentManager:
             self._answer_anyway(turn, model, prepared, tool_list, text_mode)
         self._show_bulletin(turn, model)
         self._report_broken_files(turn, model)
-        self._report_nothing_done(turn, model)
+        if not turn.simple_mode:
+            self._report_nothing_done(turn, model)
         self._goal_line(turn, model)
 
         # Title is deterministic so the terminal frame stays fast. Memory extraction
@@ -1386,7 +1454,7 @@ class AgentManager:
                     tool_rescued=bool(turn.text_calls), latency_ms=turn.sense_trace["elapsed_ms"])
             except Exception:
                 log.warning("adaptive outcome recording failed", exc_info=True)
-        if turn.inference.get("said_by_kiwibro") != "read_file" or turn.steering_received:
+        if not turn.simple_mode and (turn.inference.get("said_by_kiwibro") != "read_file" or turn.steering_received):
             self._start_memory_extraction(turn.conversation_id, model)
         safemode.commit_turn(self.db, turn)
         turn.finish(
@@ -1649,8 +1717,13 @@ class AgentManager:
             self._say(turn, model, line, {"checked_by_kiwibro": True}, "look")
             return
         lead = message["content"].removesuffix(content)
+        redundant = re.search(r"(?:Not good enough yet:|Still not right:|Worse than before:|That made it worse:)", lead, re.I)
+        if redundant:
+            turn.emit("retract", {"text": lead[redundant.start():] + content, "now": True})
+            lead = lead[:redundant.start()]
+        else:
+            turn.emit("retract", {"text": content, "now": True})
         self.db.update_message(message["id"], content=f"{lead.rstrip()}\n\n{line}".strip())
-        turn.emit("retract", {"text": content, "now": True})
         turn.emit("delta", {"text": ("\n\n" if turn.reply_text.strip() else "") + line})
         turn.reply_text += "\n" + line
         turn.inference["said_by_kiwibro"] = "look"
@@ -3089,9 +3162,11 @@ class AgentManager:
         settings, model = self._settings(), str(turn.model)
         info = self.llm.model_info(model)
         system_prompt = self._system_prompt(
-            {**settings, "workspace": self._folder(turn.conversation_id)}, model=model, model_info=info
+            {**settings, "simple_mode": turn.simple_mode, "workspace": self._folder(turn.conversation_id)}, model=model, model_info=info
         )
         tool_list = self._tool_list(model, settings, info, turn=turn)
+        text_mode = (not turn.simple_mode and bool(settings.get("agent_enabled", True))
+                     and not (info or {}).get("tools", False))
         turn.system_prompt = system_prompt
         turn.reserve = self._tool_tokens(model, tool_list, info)
         if turn.direct_image:
@@ -3100,10 +3175,10 @@ class AgentManager:
         prepared = self.context.prepare(
             turn.conversation_id, model, system_prompt, turn_context=turn.turn_context, reserve_tokens=turn.reserve,
             anchor_user_id=turn.user_message_id if turn.direct_image else None,
+            allow_tools=bool(tool_list or text_mode),
         )
         turn.page_limit = library.page_limit(prepared.budget)
         self._emit_context(turn, prepared)
-        text_mode = bool(settings.get("agent_enabled", True)) and not (info or {}).get("tools", False)
         return model, system_prompt, tool_list, text_mode, prepared
 
     def _stream_with_recovery(
@@ -3161,7 +3236,7 @@ class AgentManager:
         # laptop: 96 s and 112 s before the first word). ``held`` is that top as the slot holds it now.
         held = inference.PREFIX_TRACKER.held(model, self.llm.mind_server()) if native_mind else None
         catalog = None  # the whole tool block, for a request of this turn that offers no tools
-        if held is not None and not tool_list and not text_mode and turn.direct_image is None:
+        if not turn.simple_mode and held is not None and not tool_list and not text_mode and turn.direct_image is None:
             catalog = self._tool_list(model, settings, prepared.model_info)
         if turn.thinking is None:  # decided once per turn: with the server a flip re-prefills everything
             previous, flip_reads = self._thinking.get(turn.conversation_id), 0 if budgets else prepared.used
@@ -3182,6 +3257,8 @@ class AgentManager:
                 settings.get("reasoning"), turn.message, previous=previous, prompt_tokens=flip_reads, limit=limit,
             )
             self._thinking[turn.conversation_id] = turn.thinking
+        if turn.simple_mode and settings.get("reasoning") in (None, "auto") and plan.is_small_talk(turn.message):
+            turn.thinking = False
         think = turn.thinking
         extra = request_fields(think)
         prompt_extra = rendered(extra)  # what renders
@@ -3246,7 +3323,7 @@ class AgentManager:
                 )
             turn.timer = inference.RoundTimer()
             no_calls = answer_only or silent  # nothing the reply writes is taken as a call
-            turn.stream_filter = toolcall.StreamFilter(additional_openers=_GEMMA_TOOL_MARKERS if no_calls else ())
+            turn.stream_filter = None if turn.simple_mode else toolcall.StreamFilter(additional_openers=_GEMMA_TOOL_MARKERS if no_calls else ())
             turn.stream_tail, turn.loop_checked, turn.sense_checked = "", 0, 0
             turn.native_tool_charge = (
                 self._tool_tokens(model, request_tools, prepared.model_info)
@@ -3257,6 +3334,11 @@ class AgentManager:
             try:
                 # Kiwi Mind: this chat's cache slot and status line. A leading helper was announced above, once.
                 bind_turn(turn.conversation_id, None if model == turn.lead else turn.emit)
+                parameters = inspect.signature(self.llm.stream_chat).parameters
+                first_token = ({"on_first_token": turn.timer.mark_first}
+                               if "on_first_token" in parameters or any(
+                                   p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+                               ) else {})
                 result = self.llm.stream_chat(
                     model=model,
                     messages=messages,
@@ -3269,13 +3351,15 @@ class AgentManager:
                     abort=turn.abort,
                     extra=request_extra or None,
                     open_call=open_call,
+                    **first_token,
                 )
                 turn.timer.finish()
                 if native_mind and turn.direct_image is None:
                     switch = {k: request_extra[k] for k in ("chat_template_kwargs", "reasoning_effort") if k in request_extra}
                     inference.PREFIX_TRACKER.hold(model, request_tools, {**prompt_extra, **switch}, self.llm.mind_server())
                 self._note_round(turn, round_index, think=think, reuse=reuse, result=result)
-                self._rescue_tool_calls(turn, result, settings, answer_only=no_calls)
+                if not turn.simple_mode:
+                    self._rescue_tool_calls(turn, result, settings, answer_only=no_calls)
                 if kept:  # the stored reply is what the user saw: the good start, then the rest
                     result.content = f"{kept}\n\n{result.content.lstrip()}" if result.content.strip() else kept
                 return result
@@ -3348,7 +3432,7 @@ class AgentManager:
                     raise TurnAborted()
                 prepared = self.context.prepare(
                     turn.conversation_id, model, turn.system_prompt, turn_context=turn.turn_context,
-                    reserve_tokens=turn.reserve, anchor_user_id=anchor,
+                    reserve_tokens=turn.reserve, anchor_user_id=anchor, allow_tools=bool(tool_list or text_mode),
                 )
                 self._emit_context(turn, prepared)
                 turn.partial_text = ""
@@ -3363,6 +3447,8 @@ class AgentManager:
                         continue
                     return ChatResult()
                 if turn.lead is None or model != turn.lead or turn.partial_text or turn.partial_reasoning:
+                    raise
+                if not self.llm.mind().usable():
                     raise
                 # The helper could not start, or failed before showing anything: Kiwi Mind finishes the turn.
                 log.info("turn %s: %s could not answer (%s); Kiwi Mind answers", turn.conversation_id, turn.lead_name, exc.message)
@@ -3395,6 +3481,8 @@ class AgentManager:
         """Fold one round's inference telemetry into the turn's ``done.inference``."""
         timing = turn.timer.stats((result.usage or {}).get("completion_tokens")) if turn.timer else {}
         counted = result.timings or {}
+        if "ttft_ms" not in timing and counted.get("prompt_ms", 0) > 0:
+            timing["ttft_ms"] = round(counted["prompt_ms"])
         reuse = inference.server_reuse(counted) or reuse  # the direct engine counts exactly
         if counted.get("predicted_per_second") and counted.get("predicted_n", 0) >= 8:
             timing["tokens_per_s"] = round(counted["predicted_per_second"], 1)
@@ -3674,10 +3762,15 @@ class AgentManager:
                 return None
             summary = conversation["summary"]
             history = self.db.list_messages(conversation_id, after_seq=conversation["summary_through_seq"])
-        messages = build_llm_messages(
-            combine_system_prompt(system_prompt, summary), [*history, {"role": "user", "content": "…"}]
-        )
         tool_list = self._tool_list(model, settings, model_info)
+        info = model_info or {}
+        text_mode = (not settings.get("simple_mode") and bool(settings.get("agent_enabled", True))
+                     and not info.get("tools", False))
+        messages = build_llm_messages(
+            combine_system_prompt(system_prompt, summary),
+            [*history, {"role": "user", "content": "…"}],
+            allow_tools=bool(tool_list or text_mode),
+        )
         if history:
             _ctx, budget, _info = self.context.budget_for(model)
             if _native_mind(model, model_info):
@@ -3685,8 +3778,7 @@ class AgentManager:
             used = self.context.used_tokens(messages, model)
             if used > int(budget * COMPACT_TRIGGER) or used > readiness.warm_limit(model):
                 return None
-        info = model_info or {}
-        if settings.get("agent_enabled", True) and not info.get("tools", False):
+        if text_mode:
             messages = toolcall.to_text_protocol(messages)
         profile = inference.model_profile(model, info)
         previous = self._thinking.get(conversation_id) if conversation_id else None
@@ -3708,6 +3800,8 @@ class AgentManager:
         conversation (a model that cannot be reloaded larger), the minimal set is
         sent instead; others still run when called by name."""
         info = model_info or {}
+        if settings.get("simple_mode") or (turn and turn.simple_mode):
+            return None
         if not settings.get("agent_enabled", True) or not info.get("tools", False):
             return None
         if _native_mind(model, info):
@@ -3783,6 +3877,8 @@ class AgentManager:
 
     def _turn_context(self, turn: Turn, settings: dict[str, Any]) -> str:
         """Volatile per-turn note: clock, retrieved memories, directive ledger (never message 0)."""
+        if turn.simple_mode:
+            return inference.time_line()
         reading = turn.reading or readings.TurnReading()
         # "and in Rust?" finds what the question before it was about
         lookup = f"{turn.before[:300]} {turn.message}" if readings.continues(reading) and turn.before else turn.message
@@ -4176,11 +4272,12 @@ class AgentManager:
                           "directories and filenames from the successful read tool arguments.")
             else:
                 prepared = self.context.extend(
-                    prepared, turn.conversation_id, model, turn.system_prompt, turn_context=turn.turn_context
+                    prepared, turn.conversation_id, model, turn.system_prompt, turn_context=turn.turn_context,
+                    allow_tools=not turn.simple_mode and bool(tool_list or text_mode or (prepared.model_info or {}).get("tools", False)),
                 )
             turn.emit("status", {"phase": "thinking", "label": "Putting the answer together"})
             result = self._stream_with_recovery(
-                turn, model, prepared, tool_list, 1, text_mode=text_mode, nudge=nudge, cool=True, answer_only=repo_answer,
+                turn, model, prepared, tool_list, 1, text_mode=text_mode, nudge=nudge, cool=True, answer_only=True,
             )
             self._record_usage(turn, result, prepared)
             text = (result.content or "").strip()
@@ -4225,7 +4322,8 @@ class AgentManager:
                 break
             self._handle_tool_calls(turn, result.tool_calls, settings)
             prepared = self.context.extend(
-                prepared, turn.conversation_id, model, turn.system_prompt, turn_context=turn.turn_context
+                prepared, turn.conversation_id, model, turn.system_prompt, turn_context=turn.turn_context,
+                allow_tools=bool(tool_list or text_mode)
             )
         if not said:  # never leave a note without a reply
             message = self.db.add_message(turn.conversation_id, "assistant", prompts.NO_ANSWER, model=turn.model,
@@ -4250,6 +4348,8 @@ class AgentManager:
         model_info: dict[str, Any] | None = None,
     ) -> str:
         """Message 0: everything here must be stable across turns (KV-cache prefix)."""
+        if settings.get("simple_mode"):
+            return prompts.SIMPLE_MODE_SYSTEM_PROMPT
         name = str(settings.get("user_name") or "").strip()
         user_block = prompts.USER_BLOCK.format(name=name) if name else ""
         model_block = prompts.MODEL_BLOCK.format(model=model) if model else ""
@@ -4537,6 +4637,8 @@ class AgentManager:
         # What is next rides on the round's last result: stored with it, so the next
         # request's prefix matches what the server already has cached.
         progress = self._advance_plan(turn, finished)
+        if turn.pages.due() and "No more tool calls are needed" in progress:
+            progress = ""
         if searched and turn.search_rounds == plan.SEARCH_ROUNDS_SOFT:
             progress = "\n".join(filter(None, (progress, prompts.SEARCH_ENOUGH.format(count=turn.search_rounds))))
         for position, (item, result, duration) in enumerate(finished):
@@ -4899,6 +5001,8 @@ class AgentManager:
             elif stable_table_repeat:
                 message = "This exact table analysis already succeeded for the unchanged file. Use the earlier result."
             stopped = refuse(message, "Duplicate tool call stopped")
+            if seen >= 2:
+                stopped["result"].meta["duplicate_refused"] = True
             table_workflow = name == "analyze_table" or (name == "calculate" and "analyze_table" in turn.tools_ok)
             if table_workflow and observed:
                 stopped["result"].meta["repeated_table_result"] = True

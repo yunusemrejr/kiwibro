@@ -7,6 +7,7 @@ server that is already running instead; everything above this module is the same
 from __future__ import annotations
 
 import json
+import http.client
 import logging
 import os
 import re
@@ -19,6 +20,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
+from urllib.parse import urlsplit
 
 import requests
 
@@ -44,6 +46,7 @@ _ADAPTER_KEYS = frozenset({ADAPTERS_OFF, ADAPTER_TASK})
 _NO_TURN: tuple[str | None, Callable[[str, dict[str, Any]], None] | None] = (None, None)
 _TURN: ContextVar[tuple[str | None, Callable[[str, dict[str, Any]], None] | None]] = ContextVar(
     "kiwibro_turn", default=_NO_TURN)
+_FIRST_TOKEN: ContextVar[Callable[[], None] | None] = ContextVar("kiwibro_first_token", default=None)
 _CONTEXT_MARKERS = ("context", "n_ctx", "token", "too long", "too many", "exceeds")
 _TOOL_MARKERS = ("tool",)
 NO_MODELS = "No models yet. Open Models to download one, or drop a GGUF file into Kiwibro's models folder."
@@ -348,7 +351,8 @@ class LLMClient:
 
                 candidate = os.environ.get("KIWIMIND_CANDIDATE") == "1"
                 self._mind = Mind(self._data_dir, helper=self.helper, helper_stream=self.stream_chat,
-                                  runtime=self._mind_runtime, native_engine=self.direct_engine if candidate else None)
+                                  runtime=self._mind_runtime, native_engine=self.direct_engine if candidate else None,
+                                  settings_provider=self._settings)
             return self._mind
 
     def native_schema_tokens(self, tools: list[dict[str, Any]]) -> int | None:
@@ -513,6 +517,8 @@ class LLMClient:
     def pick_model(self, models: list[dict[str, Any]], requested: str | None = None) -> str | None:
         ids = [m["id"] for m in models]
         preferred = requested or self._settings().get("model")
+        if preferred == "none":
+            preferred = None
         if preferred and preferred in ids:
             return preferred
         if preferred and self.direct_on():
@@ -529,7 +535,7 @@ class LLMClient:
         mind = self.mind()
         if mind.usable():  # Kiwi Mind always leads; the selected model is its helper
             return KIWIMIND
-        if mind.native_mode:
+        if mind.native_mode and mind.user_enabled():
             raise LLMError("no_model", mind.reason())
         ok, models, error = self.models_status()
         if not ok:
@@ -538,7 +544,7 @@ class LLMClient:
             raise LLMError("connection", self._connection_message(self.server_url()))
         if not models:
             raise LLMError("no_model", self._no_model_message())
-        model = self.pick_model(models, requested)
+        model = self.pick_model(models, None if requested in (None, KIWIMIND, "none") else requested)
         if not model:  # pragma: no cover - guarded by models check
             raise LLMError("no_model", error or NO_MODELS)
         return model
@@ -629,23 +635,52 @@ class LLMClient:
         extra: Mapping[str, Any] | None = None,
         on_rewrite: Callable[[str, str], None] | None = None,
         open_call: bool = False,
+        on_first_token: Callable[[], None] | None = None,
     ) -> ChatResult:
         conversation, events = _take_turn()
+        on_first_token = on_first_token or _FIRST_TOKEN.get()
         if model == KIWIMIND:  # open_call is Kiwi Mind's: other models ignore it
             mind = self.mind()
             native = {"extra": extra, "on_reasoning": on_reasoning, "on_rewrite": on_rewrite} if mind.native_mode else {}
-            return mind.stream(
-                messages=messages, tools=tools, temperature=temperature, max_tokens=max_tokens, on_delta=on_delta,
-                abort=abort, conversation=conversation, events=events, open_call=open_call, **native,
-            )
+            seen = False
+            def first() -> None:
+                nonlocal seen
+                if not seen:
+                    seen = True
+                    if on_first_token:
+                        on_first_token()
+            def delta(text: str) -> None:
+                if text:
+                    first()
+                if on_delta:
+                    on_delta(text)
+            if mind.native_mode:
+                def reasoning(text: str) -> None:
+                    if text:
+                        first()
+                    if on_reasoning:
+                        on_reasoning(text)
+                native["on_reasoning"] = reasoning
+            token = _FIRST_TOKEN.set(first)
+            try:
+                result = mind.stream(
+                    messages=messages, tools=tools, temperature=temperature, max_tokens=max_tokens, on_delta=delta,
+                    abort=abort, conversation=conversation, events=events, open_call=open_call, **native,
+                )
+                if result.content or result.reasoning or result.tool_calls:
+                    first()
+                return result
+            finally:
+                _FIRST_TOKEN.reset(token)
         if events is not None:
             self._announce_helper(model, events)
         use_tools = bool(tools)
         base = url = ""  # set by _serving below, before attempt() runs
         generated = False
+        first_token_seen = False
 
         def attempt(with_tools: bool, post: Callable[..., requests.Response]) -> ChatResult:
-            nonlocal generated
+            nonlocal generated, first_token_seen
             payload = self._payload(
                 model, messages, tools if with_tools else None, temperature, max_tokens, stream=True,
                 extra=extra,
@@ -698,7 +733,11 @@ class LLMClient:
                             log.debug("skipping malformed stream chunk: %.200s", data)
                             continue
                         self._consume_chunk(chunk, result, tool_acc, on_delta, on_reasoning, on_rewrite)
-                        generated = generated or bool(result.content or result.reasoning)
+                        generated = generated or bool(result.content or result.reasoning or tool_acc)
+                        if generated and not first_token_seen:
+                            first_token_seen = True
+                            if on_first_token:
+                                on_first_token()
                     if abort is not None and abort.is_set():
                         raise TurnAborted()
             except requests.RequestException as exc:
@@ -771,6 +810,9 @@ class LLMClient:
             return
         with self._serving(model) as (base, post):
             payload = self._payload(model, messages, tools, 0.0, 1, stream=True, extra=extra)
+            if abort is not None:
+                self._abortable_prefill(base, payload, abort)
+                return
             finished = threading.Event()
             try:
                 with post(
@@ -796,6 +838,59 @@ class LLMClient:
                 finished.set()
             if abort is not None and abort.is_set():
                 raise TurnAborted()
+
+    def _abortable_prefill(self, base: str, payload: dict[str, Any], abort: threading.Event) -> None:
+        """Close the socket even when the server has not sent response headers yet."""
+        if abort.is_set():
+            raise TurnAborted()
+        url = urlsplit(base + "/v1/chat/completions")
+        if url.scheme not in ("http", "https") or not url.hostname:
+            raise LLMError("connection", self._connection_message(base))
+        cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        conn = cls(url.hostname, url.port, timeout=CONNECT_TIMEOUT)
+        done = threading.Event()
+        watcher = None
+        try:
+            conn.connect()
+            raw_sock = conn.sock
+            if raw_sock is not None:
+                raw_sock.settimeout(STREAM_READ_TIMEOUT)
+            def watch() -> None:
+                while not done.wait(0.02):
+                    if abort.is_set():
+                        sock = conn.sock or raw_sock
+                        if sock is not None:
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                        conn.close()
+                        return
+            watcher = threading.Thread(target=watch, name="kiwibro-prefill-watch", daemon=True)
+            watcher.start()
+            if abort.is_set():
+                raise TurnAborted()
+            headers = self._headers({"Accept": "text/event-stream", "Content-Type": "application/json"})
+            path = url.path + ("?" + url.query if url.query else "")
+            conn.request("POST", path, body=json.dumps(payload).encode("utf-8"), headers=headers)
+            response = conn.getresponse()
+            if response.status != 200:
+                raise classify_http_error(response.status, response.read(4000).decode("utf-8", "replace"))
+            while True:
+                line = response.readline()
+                if not line or line.startswith(b"data:"):
+                    break
+        except (OSError, http.client.HTTPException) as exc:
+            if abort.is_set():
+                raise TurnAborted() from exc
+            raise LLMError("connection", self._connection_message(base)) from exc
+        finally:
+            done.set()
+            conn.close()
+            if watcher is not None:
+                watcher.join()
+        if abort.is_set():
+            raise TurnAborted()
 
     @staticmethod
     def _close_on_abort(response: requests.Response, abort: threading.Event, finished: threading.Event) -> None:
@@ -944,7 +1039,7 @@ class LLMClient:
             if little is not None:
                 return little
             model = str(lead["id"])
-        elif model in ("", KIWIMIND):
+        elif model in ("", KIWIMIND) and self.mind().usable():
             mind = self.mind()
             if mind.native_mode:
                 from .mind.little import current_job
@@ -978,6 +1073,8 @@ class LLMClient:
                         return little
                 return self.mind().complete(messages, max_tokens=max_tokens, temperature=temperature, abort=abort)
             model = helper["id"]
+        elif model in ("", KIWIMIND):
+            model = self.resolve_model(None)
         if extra is None:
             # Non-streaming calls are utility work (summaries, memory, titles, helpers):
             # they never think. Reasoning tokens cost as much as answer tokens on a

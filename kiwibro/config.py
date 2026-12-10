@@ -181,6 +181,8 @@ def default_settings(server_url: str | None = None, workspace: str | None = None
     return {
         "model": None,
         "helper_leads": False,
+        "simple_mode": False,
+        "kiwimind_enabled": True,
         "server_url": url,
         "direct_runtime": "",
         "direct_models_dir": "",
@@ -298,7 +300,7 @@ def validate_settings_patch(patch: dict[str, Any], current: dict[str, Any]) -> d
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError("model must be a non-empty string or null")
             cleaned["model"] = value.strip() if isinstance(value, str) else None
-        elif key in ("agent_enabled", "memory_enabled", "sense_enabled", "english_only", "helper_leads"):
+        elif key in ("agent_enabled", "memory_enabled", "sense_enabled", "english_only", "helper_leads", "simple_mode", "kiwimind_enabled"):
             if not isinstance(value, bool):
                 raise ValueError(f"{key} must be a boolean")
             cleaned[key] = value
