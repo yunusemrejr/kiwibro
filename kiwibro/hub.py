@@ -26,6 +26,8 @@ from urllib.parse import quote
 
 import requests
 
+from . import basil
+
 log = logging.getLogger(__name__)
 
 HF_URL = "https://huggingface.co"
@@ -568,7 +570,11 @@ def delete_model(path: str | Path, models_dir: str | Path) -> int:
     root = Path(models_dir).expanduser().resolve()
     given = Path(path).expanduser()
     target = given.resolve()
-    if target == root or not target.is_relative_to(root) or target.suffix.lower() != ".gguf":
+    if target == root or not target.is_relative_to(root):
+        raise HubError("bad_request", "Only downloaded models inside the models folder can be deleted.")
+    if target.name == basil.WEIGHTS and not given.is_symlink() and basil.read_config(target.parent) is not None:
+        return _delete_checkpoint(target.parent, root)
+    if target.suffix.lower() != ".gguf":
         raise HubError("bad_request", "Only downloaded models inside the models folder can be deleted.")
     if not target.is_file():
         raise HubError("not_found", "That model is not installed.")
@@ -582,6 +588,16 @@ def delete_model(path: str | Path, models_dir: str | Path) -> int:
         if leftovers and all(_is_projector_file(item) for item in leftovers):
             freed += sum(_remove_file(item) for item in leftovers)
         _prune_empty(folder, root)
+    return freed
+
+
+def _delete_checkpoint(folder: Path, root: Path) -> int:
+    """Delete a Basil checkpoint folder (weights, config, tokenizer); symlinked entries are unlinked, not followed."""
+    if folder == root or root not in folder.parents:
+        raise HubError("bad_request", "Only downloaded models inside the models folder can be deleted.")
+    freed = sum(path.stat().st_size for path in folder.rglob("*") if path.is_file() and not path.is_symlink())
+    shutil.rmtree(folder)
+    _prune_empty(folder.parent, root)
     return freed
 
 

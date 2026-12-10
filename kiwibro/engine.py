@@ -45,7 +45,7 @@ from urllib.parse import urlsplit
 import requests
 
 from . import adapters as adapters_mod
-from . import families
+from . import basil, families
 from . import gguf
 
 log = logging.getLogger(__name__)
@@ -295,7 +295,28 @@ class ModelScanner:
                         continue  # an earlier folder already has this id
                     model.source = source
                     models[model.id] = model
+            for folder, config in basil.checkpoints(directory):
+                model = self._basil(directory, folder, config)
+                if model.id not in models:
+                    model.source = source
+                    models[model.id] = model
         return list(models.values())
+
+    @staticmethod
+    def _basil(root: Path, folder: Path, config: dict[str, Any]) -> LocalModel:
+        """A Basil checkpoint (see basil.py): it thinks on request, calls no tools and has a 16k window."""
+        parts = folder.relative_to(root).parts if folder != root else ()
+        publisher = parts[0] if len(parts) >= 2 else ""
+        repo = parts[-1] if parts else str(config.get("name") or folder.name)
+        base = repo.lower()
+        window = config.get("max_seq_len")
+        return LocalModel(
+            id=f"{publisher.lower()}/{base}" if publisher else base,
+            path=str(folder / basil.WEIGHTS), size_bytes=(folder / basil.WEIGHTS).stat().st_size,
+            publisher=publisher, repo=repo, arch=basil.ARCH, name=str(config.get("name") or repo).replace("-", " ").title(),
+            params="1B", quantization="BF16 · CPU only", context_length=window if type(window) is int else None,
+            thinking=True, thinking_toggle=True, aliases=tuple(sorted({f"{publisher.lower()}/{base}", base})),
+        )
 
     def _folder(self, root: Path, folder: Path, files: list[Path]) -> list[LocalModel]:
         projectors: list[Path] = []
@@ -358,6 +379,8 @@ class Runtime:
     @property
     def label(self) -> str:
         build = f" ({self.kind.upper()})" if self.kind != "unknown" else ""
+        if self.source == "basil":
+            return "Basil CPU runtime (PyTorch)"
         if self.source == "kiwibro":
             return f"llama.cpp {self.version}{build}"
         if self.source == "found":
@@ -1066,7 +1089,8 @@ class DirectEngine:
             server = running.get(model.id)
             entry: dict[str, Any] = {
                 "id": model.id, "object": "model", "type": model.kind, "publisher": model.publisher,
-                "arch": model.arch, "compatibility_type": "gguf", "quantization": model.quantization,
+                "arch": model.arch, "compatibility_type": "safetensors" if model.arch == basil.ARCH else "gguf",
+                "quantization": model.quantization,
                 "state": "loaded" if server else "not-loaded",
                 "max_context_length": model.context_length or DEFAULT_CONTEXT,
                 "capabilities": ["tool_use"] if model.tools else [],
@@ -1085,7 +1109,8 @@ class DirectEngine:
             capabilities: dict[str, Any] = {"vision": bool(model.projector), "trained_for_tool_use": model.tools}
             if model.thinking:
                 options = ["off", "on"] if model.thinking_toggle else ["on"]
-                capabilities["reasoning"] = {"allowed_options": options, "default": "on"}
+                # Basil reasons only when asked: a thought costs minutes at CPU speed
+                capabilities["reasoning"] = {"allowed_options": options, "default": "off" if model.arch == basil.ARCH else "on"}
             entry: dict[str, Any] = {
                 "key": model.id, "display_name": model.name or model.repo, "architecture": model.arch,
                 "params_string": model.params, "size_bytes": model.size_bytes,
@@ -1179,7 +1204,8 @@ class DirectEngine:
 
     def _make_room(self, model: LocalModel) -> None:
         """Stop idle servers until this model fits: least recently used first."""
-        need_mb = model.size_bytes // (1024 * 1024) + 1024
+        factor = basil.MEMORY_FACTOR if model.arch == basil.ARCH else 1
+        need_mb = factor * model.size_bytes // (1024 * 1024) + 1024
         while True:
             with self._lock:
                 idle = sorted((s for mid, s in self._servers.items() if mid != model.id and s.in_flight == 0),
@@ -1193,6 +1219,8 @@ class DirectEngine:
                 return  # it just took a request: leave it, the new model loads beside it
 
     def _start(self, model: LocalModel, context_length: int, parallel: int) -> Server:
+        if model.arch == basil.ARCH:
+            return self._start_basil(model, context_length, parallel)
         runtimes = self._runtimes()
         if not runtimes:
             raise EngineError(NO_RUNTIME)
@@ -1265,6 +1293,55 @@ class DirectEngine:
                 return server
         self._last_error = str(last)
         raise last or EngineError(f"Could not start {model.id}.")
+
+    def _start_basil(self, model: LocalModel, context_length: int, parallel: int) -> Server:
+        """Basil runs in its own CPU environment, not on llama.cpp (see basil.py). The server answers one
+        reply at a time, so the slots the caller asks for only describe how many requests may wait."""
+        installed = basil.runtime(self._data_dir)
+        if installed is None:
+            err = EngineError(basil.install_hint(self._data_dir))
+            self._last_error = str(err)
+            raise err
+        python, source = installed
+        self._make_room(model)
+        threads = int(self._settings().get("direct_threads") or 0) or physical_cores()
+        port = _free_port()
+        args = basil.command(python, source, Path(model.path).parent, model.id, port, threads)
+        env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR") if key in os.environ}
+        env["BASIL_API_KEY"] = self.api_key
+        log_path = self._log_path(model)
+        log.info("direct engine: starting %s (CPU, %d threads)", model.id, threads)
+
+        def spawn() -> subprocess.Popen[bytes]:
+            handle = open(log_path, "ab")  # noqa: SIM115 - the child owns it from here
+            try:
+                return subprocess.Popen(
+                    args, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, env=env,
+                    preexec_fn=_die_with_parent, close_fds=True,
+                )
+            finally:
+                handle.close()
+
+        try:
+            process = _SPAWNER.run(spawn)
+        except OSError as exc:
+            err = EngineError(f"Could not start Basil: {exc}")
+            self._last_error = str(err)
+            raise err from exc
+        runtime = Runtime(path=str(python), version="", kind="cpu", source="basil")
+        server = Server(model, runtime, process, port, context_length, parallel, threads, log_path)
+        self._write_pid(server)
+        try:
+            self._wait_ready(server)
+        except EngineError as exc:
+            self._kill(server)
+            self._last_error = str(exc)
+            raise
+        with self._lock:
+            self._servers[model.id] = server
+        self._last_error = None
+        log.info("direct engine: %s ready on port %d in %.1fs", model.id, port, time.time() - server.started_at)
+        return server
 
     def _launch(
         self, runtime: Runtime, model: LocalModel, context_length: int, parallel: int, speculative: bool = True,
@@ -1341,7 +1418,7 @@ class DirectEngine:
         delay = 0.05
         while time.monotonic() < deadline:
             if not server.alive():
-                raise _Crashed(f"llama.cpp stopped while loading {server.model.id}: {self._log_tail(server)}")
+                raise _Crashed(f"The model server stopped while loading {server.model.id}: {self._log_tail(server)}")
             try:
                 response = loopback_request("GET", f"{server.url}/health", timeout=2, headers=headers)
                 if response.status_code == 200:
@@ -1351,7 +1428,7 @@ class DirectEngine:
             time.sleep(delay)
             if delay < 0.15:
                 delay = min(0.15, delay + 0.025)
-        raise EngineError(f"llama.cpp did not finish loading {server.model.id} in time.")
+        raise EngineError(f"The model server did not finish loading {server.model.id} in time.")
 
     @staticmethod
     def _log_tail(server: Server) -> str:

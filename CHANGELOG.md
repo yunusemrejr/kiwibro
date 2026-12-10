@@ -4,6 +4,7 @@ All notable changes to Kiwibro are documented here.
 
 ## [Unreleased]
 
+- Basil-1B runs as a helper model. Its checkpoint folder is found beside the GGUF models, started by the direct engine in a private CPU PyTorch environment (`scripts/install_basil.sh`, `scripts/basil_server.py`) and spoken to through the same OpenAI-style endpoint as llama-server. Thinking is off unless asked, it takes no tools, and deleting it in Models removes the whole folder.
 - Native packs can declare a checksum-bound speculative draft (`dflash`, `dflash2`, `eagle3` and related types). Kiwibro starts without the draft when the server fails with it and reports its state in `GET /api/mind`.
 - Tool calls in a correction round that only asks for more words are dropped, so a small model cannot rerun finished work and change it.
 - Added `scripts/mind/fit_qwen35.py` for LoRA tuning of Qwen3.5 trunks on the agent curriculum. The Qwen3.5-2B Swift experiment and its measurements are in `docs/MIND-CANDIDATE.md`.

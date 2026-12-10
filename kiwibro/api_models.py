@@ -7,6 +7,7 @@ from typing import Any
 
 from flask import Response, current_app, jsonify, request
 
+from . import basil
 from . import hub as hubmod
 from .api import ApiError, _json_body, bp, error_body, services
 from .engine import SOURCE_LABELS, SOURCE_LMSTUDIO
@@ -83,7 +84,7 @@ def _model_view(model: Any, running: set[str], ram: int) -> dict[str, Any]:
         "source_label": SOURCE_LABELS.get(model.source, model.source),
         "deletable": model.deletable,
         "loaded": model.id in running,
-        "fit": hubmod.fit(model.size_bytes, ram),
+        "fit": hubmod.fit(model.size_bytes * (basil.MEMORY_FACTOR if model.arch == basil.ARCH else 1), ram),
     }
 
 

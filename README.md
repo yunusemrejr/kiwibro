@@ -31,6 +31,13 @@ itself with [llama.cpp](https://github.com/ggml-org/llama.cpp); no other app is 
   every turn instead; Kiwi Mind still reads your messages, saves memories and answers
   when the helper cannot, and its large model loads only then. Swap or drop the helper
   mid-chat; memories, notes and transcripts stay.
+- **Basil-1B.** [Rhine-AI/basil-1b](https://huggingface.co/Rhine-AI/basil-1b), a block-diffusion
+  model for maths and code (English only), is not a GGUF file, so llama.cpp cannot run it. Put
+  its folder under the models directory (`models/Rhine-AI/basil-1b`) and run
+  `scripts/install_basil.sh` once: it builds a private CPU PyTorch environment under
+  `runtime/basil` and pins the three reference files it needs by commit and checksum. Then
+  Basil appears with the other helpers. It runs at about one token a second on a laptop CPU,
+  reasons only when asked and calls no tools, so use it as a helper for short answers.
 - **Kiwi Sense.** A 5.5 MB reading model (WebAssembly) reads each message before the model
   does and watches each reply as it streams.
   A model that claims to be another assistant, says it cannot search when it can, or
