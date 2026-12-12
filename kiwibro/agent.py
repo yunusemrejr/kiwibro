@@ -1316,6 +1316,7 @@ class AgentManager:
             refused_before = turn.truncated_writes
             written_html: set[str] | None = (
                 set() if native and not turn.simple_mode and round_index < max_rounds - 1
+                and _RENDER_REQUEST.search(_CODE_FENCES.sub("", turn.message))
                 and not _RENDER_REFUSAL.search(turn.message)
                 else None
             )
@@ -3221,19 +3222,14 @@ class AgentManager:
         must_act = not answer_only and (round_index > 0 or (turn.plan is not None and bool(turn.plan.remaining())))
 
         def request_fields(thinking: bool) -> dict[str, Any]:
-            cap = inference.SIMPLE_THINK_BUDGET_TOKENS if turn.simple_mode else None
-            fields = (inference.budget_payload(profile, think=thinking, must_act=must_act, max_budget=cap) if budgets
-                      else inference.reasoning_payload(profile, think=thinking))
+            fields = inference.turn_payload(
+                profile, think=thinking, budgets=budgets, native=native_mind,
+                explicit_off=settings.get("reasoning") == "off", must_act=must_act, simple=turn.simple_mode,
+            )
             if budgets and thinking and not turn.simple_mode and turn.sense_trace and float(turn.sense_trace.get("complexity") or 0.0) >= 0.65:
                 boosted = min(inference.OPEN_THINK_BUDGET_TOKENS * 2, max(fields["thinking_budget_tokens"], int(turn.sense_trace.get("budget") or 0)))
                 fields["thinking_budget_tokens"] = boosted
                 fields["reasoning_budget"] = boosted
-            explicit_off = settings.get("reasoning") == "off"
-            if not thinking and (explicit_off or native_mind or profile.reasoning_toggle or not profile.reasoning):
-                # Enforce Off in the chat template too (Basil-1B, Qwen3, Gemma4, unannotated GGUFs, attached servers).
-                fields = {**fields, **inference.NO_THINKING, "chat_template_kwargs": {"enable_thinking": False}}
-                fields["thinking_budget_tokens"] = 0
-                fields["reasoning_budget"] = 0
             return fields
 
         def rendered(fields: dict[str, Any]) -> dict[str, Any]:
@@ -3803,13 +3799,13 @@ class AgentManager:
             messages = toolcall.to_text_protocol(messages)
         profile = inference.model_profile(model, info)
         previous = self._thinking.get(conversation_id) if conversation_id else None
-        think = previous if previous is not None else inference.wants_reasoning(settings.get("reasoning"), "")
+        mode = settings.get("reasoning")
+        think = previous if previous is not None and mode not in ("on", "off") else inference.wants_reasoning(mode)
         native_mind = _native_mind(model, model_info)
-        if native_mind and not think:
-            return messages, tool_list, {**inference.NO_THINKING, "chat_template_kwargs": {"enable_thinking": False}}
-        if inference.uses_budgets(profile, native_mind or self.llm.direct_on()):
-            return messages, tool_list, dict(inference.TEMPLATE_THINKING) if profile.reasoning_toggle else {}
-        extra = inference.reasoning_payload(profile, think=think)
+        extra = inference.turn_payload(
+            profile, think=think, budgets=inference.uses_budgets(profile, native_mind or self.llm.direct_on()),
+            native=native_mind, explicit_off=mode == "off", simple=bool(settings.get("simple_mode")),
+        )
         return messages, tool_list, extra
 
     def _tool_list(

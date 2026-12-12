@@ -319,6 +319,20 @@ def budget_payload(
     }
 
 
+def turn_payload(
+    profile: ModelProfile, *, think: bool, budgets: bool, native: bool, explicit_off: bool,
+    must_act: bool = False, simple: bool = False,
+) -> dict[str, Any]:
+    """Use the same template switch and budget fields for prefill and generation."""
+    if not think and (explicit_off or native or profile.reasoning_toggle or not profile.reasoning):
+        return {**NO_THINKING, "chat_template_kwargs": {"enable_thinking": False},
+                "thinking_budget_tokens": 0, "reasoning_budget": 0}
+    if budgets:
+        return budget_payload(profile, think=think, must_act=must_act,
+                              max_budget=SIMPLE_THINK_BUDGET_TOKENS if simple else None)
+    return reasoning_payload(profile, think=think)
+
+
 def adaptive_budget(text: str, *, sense_reading=None, history_turns: int = 0, model_id=None) -> dict:
     """Return the bounded, observable estimate for this turn."""
     from . import adaptive

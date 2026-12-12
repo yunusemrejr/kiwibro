@@ -42,6 +42,17 @@ def test_warm_prefix_matches_the_next_turn_of_an_open_chat(env: Env):
     _assert_prefix(warm, env.fake.stream_calls[0])
 
 
+def test_warm_prefix_honors_a_changed_thinking_switch(env: Env):
+    cid = env.svc.db.create_conversation(title="Draft")["id"]
+    env.svc.agent._thinking[cid] = True
+    env.settings_patch({"reasoning": "off"})
+    warm = env.svc.agent.warm_prefix("fake-1", cid)
+    assert warm[2]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert warm[2]["thinking_budget_tokens"] == warm[2]["reasoning_budget"] == 0
+    chat_events(env, "hello there", conversation_id=cid)
+    _assert_prefix(warm, env.fake.stream_calls[0])
+
+
 # --- automatic permissions -----------------------------------------------------------
 
 

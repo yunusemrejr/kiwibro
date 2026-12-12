@@ -9,6 +9,7 @@ All notable changes to Kiwibro are documented here.
 - The home screen shows recent chats with short previews. Open Notes or Memory to see saved items. Switching chats keeps unsent text separate in the current tab.
 - Find messages with Ctrl+Shift+F, jump to a question or branch from an answer. Opening a chat loads the newest 16 turns. The full conversation remains available for export.
 - Long-chat recall quotes the passage containing matching terms and can recover the answer to an older question. The context budget accounts for caller guidance and calibration before adding excerpts.
+- Model warm-up and chat share the thinking controls. Automatic page checks wait until the end of the turn unless you ask for an immediate render check.
 - Branches carry the activity ledger through the chosen reply. Global search and home previews leave out private chats.
 
 

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from kiwibro.agent import AgentManager, Turn
-from kiwibro.engine import DirectEngine, EngineError, Runtime
+from kiwibro.engine import DirectEngine, EngineError, Runtime, Server
 from kiwibro.llm import ADAPTERS_OFF, ADAPTER_TASK, LLMClient
 from kiwibro.mind import KIWIMIND
 from kiwibro.mind.native_generic import NATIVE_MODEL, describe_pack
@@ -142,10 +142,10 @@ def test_managed_server_uses_only_pack_adapter_and_retries_trunk(adapter_pack, t
         launches.append(loras)
         if loras:
             raise EngineError("adapter startup timed out")
-        return SimpleNamespace(adapters=())
+        return Server(model, runtime, SimpleNamespace(poll=lambda: 0), port=0,
+                      context_length=context, parallel=parallel, threads=1, log_path="")
 
     monkeypatch.setattr(engine, "_launch", launch)
-    monkeypatch.setattr(engine, "_kill", lambda _server: None)
     try:
         assert engine.ensure(NATIVE_MODEL).adapters == ()
         assert launches == [model.pack_adapters, ()]
