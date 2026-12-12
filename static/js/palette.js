@@ -148,6 +148,16 @@ function buildCommands() {
       run: () => clickById("new-chat"),
     },
     {
+      id: "act-find",
+      group: "Actions",
+      title: "Find messages",
+      subtitle: "Search replies or jump to a question",
+      shortcut: IS_MAC ? "⇧⌘F" : "Ctrl Shift F",
+      keywords: "search history find outline messages",
+      icon: "search",
+      run: () => clickById("find-all"),
+    },
+    {
       id: "act-theme",
       group: "Actions",
       title: theme === "dark" ? "Switch to Light theme" : "Switch to Dark theme",

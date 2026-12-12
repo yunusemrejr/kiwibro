@@ -340,6 +340,26 @@ async function checkResponsive(page) {
   }).then((detail) => `${detail} (viewport ${viewport.width})`);
 }
 
+async function checkHistory(page) {
+  await ensureEmptyState(page);
+  await page.fill(SEL.composerInput, "Keep this draft here");
+  await page.keyboard.press("Control+Shift+f");
+  await page.fill("#finder-input", "Reciprocal");
+  await page.selectOption("#finder-role", "assistant");
+  await page.waitForSelector(".find-hit");
+  await page.focus("#finder-input");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".is-target .branch-reply");
+  if (await page.inputValue(SEL.composerInput)) throw new Error("draft leaked across chats");
+  await page.click(".is-target .branch-reply");
+  await page.waitForFunction(() => document.querySelector("#thread-name").textContent.endsWith("(fork)"));
+  await page.click(SEL.brandHome);
+  if (await page.inputValue(SEL.composerInput) !== "Keep this draft here") throw new Error("draft lost");
+  await page.fill(SEL.composerInput, "");
+  return "keyboard search, reply branch and independent drafts";
+}
+
 async function checkShortcuts(page) {
   const problems = [];
   // Ctrl+N -> new chat / empty state
@@ -843,6 +863,7 @@ async function main() {
       ["a11y", checkA11y],
       ["responsive-desktop", checkResponsive],
       ["shortcuts", checkShortcuts],
+      ...(options.mode === "mock" ? [["history", checkHistory]] : []),
     ];
     if (wanted.has("checks")) {
       console.log("\n== checks ==");

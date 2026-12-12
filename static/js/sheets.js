@@ -436,7 +436,13 @@ export function createMemorySheet({ dialog, api, onChange, onOpenConversation })
     }
   });
 
-  const open = () => {
+  const open = (query = null) => {
+    if (typeof query === "string") {
+      state.q = query.trim().split(/\s+/).slice(0, 4).join(" ");
+      searchEl.value = state.q;
+      state.kind = "";
+      renderKinds();
+    }
     openSheet(dialog);
     if (!state.loaded) render();
     refresh();

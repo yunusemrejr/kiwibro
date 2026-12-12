@@ -349,16 +349,27 @@ Deletes an installed build: `{"ok": true, "freed_bytes": 80000000, "installer": 
   {"id": "c_...", "title": "Kiwi facts", "model": "qwen3.8-2b", "pinned": false,
    "private": false, "message_count": 6, "created_at": "...", "updated_at": "..."}]}
 ```
-Order: pinned first, then `updated_at` desc.
+Pinned chats come first, then chats in descending order of `updated_at`. The five most
+recent non-private chats with messages include a `preview` of up to 200 characters from the
+last non-empty user or assistant message. Other previews are null.
 
 ### `GET /api/conversations/search?q=<text>`
 ```json
-{"ok": true, "matches": [{"id": "c_...", "snippet": "...the Lisbon trip budget is 900 euros..."}]}
+{"ok": true, "matches": [{"id": "c_...", "seq": 4, "snippet": "...the Lisbon trip budget is 900 euros..."}]}
 ```
 Chats whose messages match `q` (full-text search over message content), best match first,
 one entry per chat, at most 30. The snippet is a short cut around the match, with the common
 markdown marks removed. `q` shorter than 2 characters returns `"matches": []`. Chat titles are
 not searched here: the sidebar filter matches them itself.
+
+### `GET /api/exchanges?q=<text>&conversation_id=<id>&role=<role>`
+Returns `matches` with `id` (chat), `title`, `seq`, `role`, `created_at` and `snippet`.
+Both search routes match all words and allow a prefix on the last word. Global searches
+exclude private chats, tool output and reasoning. Specify `conversation_id` to search one
+chat, including a private one. The optional role is `user` or `assistant`. Queries may contain
+up to 200 characters. Results include the best 40 matches and `has_more`.
+Omit the query in a chat for its questions, newest first. Pass the last result’s sequence
+in `before_seq` to load earlier questions.
 
 ### `POST /api/conversations`
 Body `{"title": "...", "model": "...", "private": false, "workspace": "~/Desktop/app"}` (all
@@ -385,6 +396,12 @@ of its history for the next turn; `?warm=0` reads it without that (an export). `
 `"page": {"has_more", "oldest_seq"}`, and the next page is requested with `before_seq` set to
 the returned `oldest_seq`. 404 unknown id.
 
+Use `?window=latest` for the last 16 turns, or `?window=<seq>` to start with the turn
+containing a search result. Pass `page.older` or `page.newer` back as the next `window` value.
+A null cursor means the end in that direction. Historical windows skip model warm-up.
+The meter estimates the live context using cached costs for older messages. The unpaged
+endpoint still returns the entire transcript.
+
 ### `PATCH /api/conversations/<id>`
 Body `{"title"?: str, "pinned"?: bool, "private"?: bool}` → `{"ok": true, "conversation": {...}}`.
 Setting a title turns automatic titling off for that chat. A private chat is never saved to
@@ -404,6 +421,10 @@ their seqs. The copy keeps the model, the workspace and the private flag. The su
 only when the source's summary reaches up to `N`; otherwise the copy has no summary. The title
 is `"<title> (fork)"` and automatic titling is off for the copy. Returns `201`
 `{"ok": true, "conversation": {...}}`. Unknown id: `404 not_found`.
+
+To branch at a specific reply, send `{"reply_id": "m_..."}` instead of `seq`. The reply
+must belong to this chat and contain no pending tool calls. The branch retains ledger
+entries through the cut. Safe copy sessions and unsaved file changes stay with the source.
 
 ### `POST /api/conversations/<id>/compact`
 Folds older messages into the chat's summary now, as context work does when the window fills.

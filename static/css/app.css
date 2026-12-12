@@ -157,16 +157,16 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* Warm anodized walnut-charcoal ground (hue 46° — never slate/blue/green dark slop) */
-  --bg: oklch(0.185 0.014 46);
-  --bg-rail: oklch(0.158 0.013 44);
-  --surface: oklch(0.224 0.015 46);
-  --surface-2: oklch(0.264 0.016 48);
-  --surface-3: oklch(0.305 0.017 50);
+  /* Warm walnut ground drawn from the kiwi’s plumage */
+  --bg: oklch(0.247 0.057 49);
+  --bg-rail: oklch(0.222 0.048 49);
+  --surface: oklch(0.285 0.043 51);
+  --surface-2: oklch(0.325 0.042 51);
+  --surface-3: oklch(0.355 0.041 41);
   --ink: oklch(0.935 0.008 78);
   --ink-2: oklch(0.785 0.010 72);
   --ink-3: oklch(0.66 0.011 66);
-  --border: oklch(0.315 0.015 48);
+  --border: oklch(0.394 0.041 58);
 
   /* Golden-kiwi chartreuse live accent on umber (hue 114°) */
   --accent: oklch(0.77 0.14 114);
@@ -180,7 +180,7 @@
   --bg-header: var(--surface);
   --bg-sidebar: var(--bg-rail);
   --bg-code: oklch(0.162 0.013 44);
-  --sheet: oklch(0.206 0.014 46);
+  --sheet: oklch(0.256 0.057 52);
   --hover-subtle: oklch(0.935 0.008 78 / 0.055);
   --hover-strong: oklch(0.935 0.008 78 / 0.10);
   --bar-track: oklch(0.935 0.008 78 / 0.10);
@@ -188,12 +188,12 @@
   --scroll-thumb: oklch(0.935 0.008 78 / 0.16);
   --scroll-thumb-hover: oklch(0.935 0.008 78 / 0.28);
   --scrim-bg: oklch(0.10 0.010 44 / 0.64);
-  --dock-fade-end: oklch(0.185 0.014 46 / 0);
+  --dock-fade-end: oklch(0.247 0.057 49 / 0);
   --bubble-bg: oklch(0.255 0.016 48);
   --bubble-border: oklch(0.35 0.016 50);
 
   --faint: oklch(0.62 0.010 64);
-  --line-2: oklch(0.385 0.016 50);
+  --line-2: oklch(0.47 0.043 58);
   --trail: oklch(0.50 0.016 52);
   --field-line: oklch(0.54 0.016 54);
 

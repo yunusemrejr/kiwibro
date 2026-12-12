@@ -4,6 +4,8 @@
  */
 
 import { api, IS_MOCK, consumeSSE, chatError } from "./api.js";
+import { initWorkbench, updateMachine, renderRecent } from "./workbench.js";
+import { initFinder } from "./history.js";
 import { createChatView } from "./chat.js";
 import { createShowFiles } from "./showfiles.js";
 import { createAttachments } from "./attachments.js";
@@ -305,8 +307,9 @@ function setupStep() {
 }
 
 function renderHome() {
+  updateMachine(state);
   const name = (state.settings?.user_name || "").trim().split(/\s+/)[0];
-  els.emptyTitle.textContent = name ? `Hi ${name}` : "Kiwibro";
+  els.emptyTitle.textContent = name ? `Hi, ${name}` : "What’s on your mind?";
   const step = setupStep();
   els.heroSetup.hidden = !step;
   if (step) els.heroSetupText.textContent = step.text;
@@ -799,6 +802,10 @@ async function refreshModels({ quiet = false } = {}) {
 /* -------------------------------------------------------------------------- */
 
 function renderSidebar() {
+  renderRecent(state.conversations, openConversation);
+  const active = state.conversations.find(c => c.id === state.conversationId);
+  $("#thread-bar").hidden = !active;
+  $("#thread-name").textContent = active?.title || "";
   clear(els.convList);
   const q = (state.convFilter || "").trim().toLowerCase();
   const conversations = state.conversations
@@ -863,7 +870,7 @@ function renderSidebar() {
     if (snippet) {
       open.append(el("span", { class: "conv-text" }, [
         el("span", { class: "conv-title", text: conversation.title || "New chat" }),
-        el("span", { class: "conv-snippet", text: snippet }),
+        el("span", { class: "conv-snippet", text: snippet.snippet }),
       ]));
     } else {
       open.append(el("span", { class: "conv-title", text: conversation.title || "New chat" }));
@@ -890,7 +897,7 @@ function renderSidebar() {
     open.append(time);
     open.addEventListener("click", () => {
       closeDrawer();
-      openConversation(conversation.id);
+      openConversation(conversation.id, { target: snippet?.seq });
     });
 
     const menuButton = el(
@@ -1041,7 +1048,11 @@ async function deleteConversation(conversation) {
     await api.deleteConversation(conversation.id);
     closePopover();
     state.conversations = state.conversations.filter((entry) => entry.id !== conversation.id);
+    drafts.delete(conversation.id);
     if (state.conversationId === conversation.id) {
+      els.input.value = "";
+      switchDraft(null);
+      setHistoryMode(false);
       state.conversationId = null;
       state.conversation = null;
       localStorage.removeItem(STORAGE.conversation);
@@ -1126,47 +1137,134 @@ function detachCurrentStream() {
   renderSidebar();
 }
 
-async function openConversation(id, { silent = false } = {}) {
+// Drafts are tab-local and never written to disk. A private new draft keeps its switch.
+const drafts = new Map();
+let navigation;
+let historyMode = false;
+function switchDraft(next) {
+  const id = state.conversationId;
+  if (id === next) return;
+  if (els.input.value) drafts.set(id, { text: els.input.value, private: state.privateNext });
+  else drafts.delete(id);
+  const saved = drafts.get(next);
+  drafts.delete(next);
+  if (!next) state.privateNext = Boolean(saved?.private);
+  els.input.value = saved?.text || "";
+  els.input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function setHistoryMode(earlier) {
+  historyMode = earlier;
+  $("#thread-latest").hidden = !earlier;
+  $("#dock").hidden = earlier;
+}
+
+function focusMessage(hit) {
+  els.chat.querySelector(".is-target")?.classList.remove("is-target");
+  hit.classList.add("is-target");
+  hit.tabIndex = -1;
+  hit.focus({ preventScroll: true });
+  hit.scrollIntoView({ block: "center" });
+}
+
+function renderOutline(atEnd = true) {
+  const outline = $("#thread-outline");
+  const questions = $$(".msg-user", els.chat);
+  outline.replaceChildren();
+  outline.hidden = questions.length < 2;
+  if (outline.hidden) return;
+  const list = el("div", { class: "outline-list" });
+  for (const question of questions) {
+    const label = question.querySelector(".bubble")?.textContent || "Attachment";
+    list.append(el("button", { type: "button", text: label.slice(0, 140), title: label.slice(0, 250),
+      on: { click: () => focusMessage(question) } }));
+  }
+  outline.append(el("h2", { text: "On this page" }), list);
+  if (atEnd) list.scrollTop = list.scrollHeight;
+}
+
+function displayPage(data, target) {
+  const { older, newer } = data.page || {};
+  setHistoryMode(Boolean(newer));
+  const conversation = data.conversation;
+  // A later summary can give away the outcome when reading an earlier exchange.
+  $("#main").classList.remove("is-desk-home");
+  $("#workbench-inspector").hidden = false;
+  chatView.renderConversation(data.messages, newer ? { ...conversation, summary: null } : conversation);
+  function movePage(cursor, text) {
+    return el("button", { type: "button", class: "history-page", text,
+      on: { click: () => openConversation(conversation.id, { cursor }) } });
+  }
+  if (older) els.chat.prepend(movePage(older, "Earlier messages"));
+  if (newer) els.chat.append(movePage(newer, "Newer messages"));
+  renderOutline(!target);
+  if (target) {
+    const hit = els.chat.querySelector(`[data-seq="${Number(target)}"]`);
+    if (hit) focusMessage(hit);
+  } else if (!newer) chatView.scrollToBottom();
+  else els.transcript.scrollTop = 0;
+}
+
+async function openConversation(id, { silent = false, target, cursor } = {}) {
   if (!id) return false;
-  if (id === state.conversationId && state.conversation) {
+  navigation?.abort();
+  const same = id === state.conversationId;
+  if (same && !cursor && !target && !historyMode) {
     closeDrawer();
     focusComposerSoon();
     return true;
   }
-  if (state.streaming) {
-    detachCurrentStream();
+  if (same && state.streaming) {
+    toast("Wait for the reply to finish before jumping through this chat.");
+    return false;
   }
+  navigation = new AbortController();
+  const { signal } = navigation;
   try {
-    const data = await api.conversation(id);
-    attachmentsUI.clear();
+    const data = await api.conversation(id, { window: target || cursor || "latest", warm: !same && !target, signal });
+    if (signal.aborted) return false;
+    if (state.streaming) detachCurrentStream();
+    if (!same) {
+      switchDraft(id);
+      attachmentsUI.clear();
+    }
     state.conversationId = id;
     state.conversation = data.conversation || null;
+    $("#ins-ram-fit").textContent = (state.conversation?.workspace || state.workspace || "").replace(/^\/home\/[^/]+(?=\/|$)/, "~");
     localStorage.setItem(STORAGE.conversation, id);
-    chatView.renderConversation(data.messages, data.conversation);
-    renderPrivateToggle();
-    offerRetryIfUnanswered(id, data);
-    updateContext(data.context);
     renderSidebar();
+    displayPage(data, target);
+    renderPrivateToggle();
+    if (!historyMode) offerRetryIfUnanswered(id, data);
+    updateContext(data.context);
     updateComposerState();
     setStreamingUI(backgroundStreams.has(id));
     safeCopy?.refresh();
     showFiles.refresh();
-    watchReadiness(); // opening a chat prefills its history on the server
+    watchReadiness();
     closeDrawer();
-    if (!silent) focusComposerSoon();
+    if (!silent && !target && !historyMode) focusComposerSoon();
     return true;
   } catch (error) {
-    if (localStorage.getItem(STORAGE.conversation) === id) {
-      localStorage.removeItem(STORAGE.conversation);
-    }
-    if (!silent) toast(error?.message || "Couldn't open that chat", { tone: "error" });
-    if (state.conversationId === id) {
-      state.conversationId = null;
-      state.conversation = null;
-      chatView.reset();
-      renderSidebar();
-    }
+    if (signal.aborted) return false;
+    if (!silent) toast(error?.message || "Couldn’t open that chat.", { tone: "error" });
     return false;
+  }
+}
+
+async function branchFromReply(button) {
+  const id = state.conversationId;
+  if (!$("#safecopy-strip").hidden && !window.confirm("This branch copies the conversation only. The safe copy and its changes stay in the original chat. Continue?")) return;
+  button.disabled = true;
+  try {
+    const data = await api.branchReply(id, button.dataset.messageId);
+    await refreshConversations();
+    if (state.conversationId === id && button.isConnected) await openConversation(data.conversation.id);
+    toast("Created a branch. The original chat is unchanged.");
+  } catch (error) {
+    toast(error.message || "Couldn’t create a branch.", { tone: "error" });
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -1175,8 +1273,8 @@ async function reloadCurrentChat() {
   const id = state.conversationId;
   if (!id) return;
   try {
-    const data = await api.conversation(id);
-    if (state.conversationId === id) chatView.renderConversation(data.messages, data.conversation);
+    const data = await api.conversation(id, { window: "latest" });
+    if (state.conversationId === id && !historyMode && !state.streaming) displayPage(data);
   } catch {
     /* the next time the chat opens it shows the note */
   }
@@ -1208,13 +1306,15 @@ function showEmptyState() {
 }
 
 function newChat() {
+  navigation?.abort();
+  setHistoryMode(false);
+  switchDraft(null);
   if (state.streaming) {
     detachCurrentStream();
   }
   attachmentsUI.clear();
   state.conversationId = null;
   state.conversation = null;
-  state.privateNext = false;
   safeCopy?.refresh();
   showFiles.refresh();
   renderPrivateToggle();
@@ -1305,6 +1405,8 @@ function ensureConversation() {
 }
 
 async function sendMessage(rawText, { echo = true, attachments = null } = {}) {
+  if (historyMode) return;
+  navigation?.abort();
   const text = String(rawText || "").trim();
   if (!text && !attachments?.length && !attachmentsUI.count()) return;
   if (
@@ -1346,7 +1448,10 @@ async function sendMessage(rawText, { echo = true, attachments = null } = {}) {
     }
   }
   const files = attachments || attachmentsUI.take();
-  if (echo) chatView.beginUser(text || files.map((file) => file.name).join(", "), files);
+  if (echo) {
+    chatView.beginUser(text || files.map((file) => file.name).join(", "), files);
+    renderOutline();
+  }
   else chatView.beginTurn();
   state.streaming = true;
   state.lastSend = { text, attachments: files };
@@ -1426,9 +1531,9 @@ async function sendMessage(rawText, { echo = true, attachments = null } = {}) {
       }
     } else {
       if (state.conversationId && state.conversationId === cid) {
-        api.conversation(cid).then((data) => {
-          if (state.conversationId === cid) {
-            chatView.renderConversation(data.messages, data.conversation);
+        api.conversation(cid, { window: "latest" }).then((data) => {
+          if (state.conversationId === cid && !state.streaming) {
+            if (!historyMode) displayPage(data);
             updateContext(data.context);
             setStreamingUI(false);
           }
@@ -1544,6 +1649,7 @@ function handleStreamEvent(event, data, activeStream) {
     case "done":
       window.KiwiSensePanel?.setStreaming(false);
       chatView.finishDone({
+        messageId: data.message_id,
         aborted: Boolean(data.aborted),
         steered: Array.isArray(data.inference?.steered) ? data.inference.steered : [],
         acted: data.inference?.acted_instead || "",
@@ -2159,7 +2265,7 @@ function searchConversationText(text) {
     try {
       const data = await api.searchConversations(q, { signal: controller.signal });
       if (controller.signal.aborted || state.convFilter.trim() !== q) return;
-      state.convMatches = new Map((data.matches || []).map((match) => [match.id, match.snippet || ""]));
+      state.convMatches = new Map((data.matches || []).map((match) => [match.id, match]));
       renderSidebar();
     } catch (error) {
       if (error?.name !== "AbortError") state.convMatches = new Map();
@@ -2178,6 +2284,7 @@ function initChrome() {
   els.newChat.addEventListener("click", newChat);
   els.convSearch?.addEventListener("input", (event) => {
     state.convFilter = event.target.value || "";
+    state.convMatches.clear();
     renderSidebar();
     searchConversationText(state.convFilter);
   });
@@ -2201,7 +2308,10 @@ function initChrome() {
   els.modelPill.addEventListener("click", toggleModelPopover);
   els.dockRetry.addEventListener("click", reconnect);
   els.scrim.addEventListener("click", closeDrawer);
-  els.scrollBottom.addEventListener("click", () => chatView.scrollToBottom({ smooth: true }));
+  els.scrollBottom.addEventListener("click", () => {
+    if (historyMode) openConversation(state.conversationId, { cursor: "latest" });
+    else chatView.scrollToBottom({ smooth: true });
+  });
 
   els.empty.addEventListener("click", (event) => {
     const suggestion = event.target.closest("[data-prompt]");
@@ -2282,6 +2392,16 @@ function initShortcuts() {
 function init() {
   applyViewport();
   initSheets();
+  initWorkbench({ openNote: id => notesView.open(id), openMemory: text => memorySheet.open(text) });
+  initFinder({
+    currentId: () => els.empty.hidden ? state.conversationId : null,
+    jump: (id, target) => openConversation(id, { target }),
+  });
+  $("#thread-latest").onclick = () => openConversation(state.conversationId, { cursor: "latest" });
+  els.chat.addEventListener("click", event => {
+    const branch = event.target.closest(".branch-reply");
+    if (branch) branchFromReply(branch);
+  });
   initComposer();
   initChrome();
   initShortcuts();

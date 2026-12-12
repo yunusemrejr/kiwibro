@@ -672,6 +672,7 @@ export class MockBackend {
       model: conversation.model,
       pinned: conversation.pinned,
       private: Boolean(conversation.private),
+      preview: conversation.private ? null : conversation.messages.slice().reverse().find(m => m.role !== "tool" && m.content)?.content?.slice(0, 200),
       message_count: conversation.messages.filter((message) => message.role !== "tool").length,
       created_at: conversation.created_at,
       updated_at: conversation.updated_at,
@@ -1004,7 +1005,7 @@ export class MockBackend {
       const matches = [];
       for (const conversation of this.conversations) {
         const hit = q.length >= 2 && conversation.messages.find((m) => (m.content || "").toLowerCase().includes(q));
-        if (hit) matches.push({ id: conversation.id, snippet: hit.content.slice(0, 90) });
+        if (hit && !conversation.private) matches.push({ id: conversation.id, seq: hit.seq, snippet: hit.content.slice(0, 90) });
       }
       return { ok: true, matches };
     }
@@ -1020,6 +1021,29 @@ export class MockBackend {
         summary: null,
         messages: [],
       };
+    }
+
+    if (route === "/api/exchanges" && verb === "GET") {
+      const cid = url.searchParams.get("conversation_id");
+      const q = (url.searchParams.get("q") || "").toLowerCase();
+      const role = url.searchParams.get("role");
+      const before = Number(url.searchParams.get("before_seq")) || Infinity;
+      const matches = this.conversations.filter(c => cid ? c.id === cid : !c.private).flatMap(c =>
+        c.messages.filter(m => m.seq < before && ["assistant", "user"].includes(m.role)
+          && (!role || m.role === role) && (q ? m.content?.toLowerCase().includes(q) : m.role === "user"))
+          .map(m => ({ id: c.id, title: c.title, role: m.role, seq: m.seq, created_at: m.created_at, snippet: m.content.slice(0, 180) })));
+      matches.sort((a, b) => b.seq - a.seq);
+      return { ok: true, matches: matches.slice(0, 40), has_more: matches.length > 40 };
+    }
+    const fork = route.match(/^\/api\/conversations\/([^/]+)\/fork$/);
+    if (fork && verb === "POST") {
+      const source = this._conversation(decodeURIComponent(fork[1]));
+      const end = body?.reply_id ? source.messages.find(m => m.id === body.reply_id)?.seq : body?.seq ?? Infinity;
+      if (end == null) throw new MockApiError(400, "bad_request", "This reply is no longer available.");
+      const branch = this._createConversation(source.title + " (fork)");
+      branch.private = source.private;
+      branch.messages = clone(source.messages.filter(m => m.seq <= end));
+      return { ok: true, conversation: this._summary(branch) };
     }
 
     const conversationMatch = route.match(/^\/api\/conversations\/([^/]+)$/);

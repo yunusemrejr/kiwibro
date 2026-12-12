@@ -112,6 +112,7 @@ def _conversation_list_item(conversation: dict[str, Any]) -> dict[str, Any]:
         "pinned": conversation["pinned"],
         "private": bool(conversation.get("private")),
         "message_count": conversation.get("message_count", 0),
+        "preview": conversation.get("preview") if not conversation.get("private") else None,
         "created_at": conversation["created_at"],
         "updated_at": conversation["updated_at"],
     }
@@ -438,6 +439,30 @@ def search_conversations() -> Response:
     return jsonify({"ok": True, "matches": services().db.search_conversations(query)})
 
 
+@bp.get("/api/exchanges")
+def find_exchanges() -> Response:
+    db = services().db
+    query = request.args.get("q", "").strip()
+    role = request.args.get("role", "")
+    cid = request.args.get("conversation_id") or None
+    if len(query) > 200 or role not in ("", "user", "assistant"):
+        raise ApiError("bad_request", "Invalid search text or role.", 400)
+    if cid and not db.get_conversation(cid):
+        raise ApiError("not_found", "Conversation not found.", 404)
+    before = request.args.get("before_seq")
+    if before is not None and (query or not cid):
+        raise ApiError("bad_request", "Only the chat outline accepts a cursor.", 400)
+    rows = db.find_exchanges(query, conversation_id=cid, role=role, limit=41,
+                             before_seq=_positive_seq(before) if before is not None else None)
+    return jsonify({"ok": True, "matches": rows[:40], "has_more": len(rows) > 40})
+
+
+def _positive_seq(raw: str) -> int:
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18 or int(raw) < 1:
+        raise ApiError("bad_request", "Expected a positive message number.", 400)
+    return int(raw)
+
+
 @bp.post("/api/conversations")
 def create_conversation() -> Response:
     svc = services()
@@ -506,7 +531,18 @@ def get_conversation(conversation_id: str) -> Response:
         raise ApiError("not_found", "Conversation not found.", 404)
     limit, before_seq = _page_params()
     page: dict[str, Any] = {}
-    if limit is None:
+    window = request.args.get("window")
+    if window is not None:
+        if limit is not None or before_seq is not None:
+            raise ApiError("bad_request", "Use either a turn window or message pagination.", 400)
+        before = window.startswith("before.")
+        anchor = None if window == "latest" else _positive_seq(window.removeprefix("before."))
+        try:
+            messages, page = svc.db.turn_window(conversation_id, anchor, before=before)
+        except LookupError as exc:
+            raise ApiError("not_found", str(exc), 404) from None
+        estimate_messages = None if page["newer"] else messages
+    elif limit is None:
         messages = svc.db.list_messages(conversation_id)
         estimate_messages = messages
     else:
@@ -520,12 +556,12 @@ def get_conversation(conversation_id: str) -> Response:
         estimate_messages = None  # estimate from the summary window, not the page
     busy = svc.agent.is_busy(conversation_id)
     # ?warm=0 reads a chat without prefilling it (an export is not a next turn).
-    if before_seq is None and not busy and request.args.get("warm") != "0":
+    if window in (None, "latest") and before_seq is None and not busy and request.args.get("warm") != "0":
         _prepare_model(svc, conversation_id=conversation_id)  # the next turn re-reads this history
     model = conversation.get("model") or svc.settings_provider().get("model")
     context = (
         svc.context.estimate_conversation(
-            conversation_id, model or "", conversation=conversation, db_messages=estimate_messages
+            conversation_id, model or "", conversation=conversation, db_messages=estimate_messages, paged=window is not None
         )
         if model
         else {"used": 0, "budget": 30720, "percent": 0}
@@ -619,7 +655,13 @@ def fork_conversation(conversation_id: str) -> Response:
         isinstance(through_seq, bool) or not isinstance(through_seq, int) or through_seq < 0
     ):
         raise ApiError("bad_request", "seq must be a non-negative integer.", 400)
-    new_conv = svc.db.fork_conversation(conversation_id, through_seq=through_seq)
+    reply_id = data.get("reply_id") if isinstance(data, dict) else None
+    if reply_id is not None and (through_seq is not None or not isinstance(reply_id, str) or not reply_id):
+        raise ApiError("bad_request", "Choose a single reply or sequence.", 400)
+    try:
+        new_conv = svc.db.fork_conversation(conversation_id, through_seq=through_seq, reply_id=reply_id)
+    except ValueError as exc:
+        raise ApiError("bad_request", str(exc), 400) from None
     if new_conv is None:
         raise ApiError("not_found", "Conversation not found.", 404)
     if not new_conv.get("model"):

@@ -699,10 +699,16 @@ export function createNotesView({ dialog, api, onCount, onOpenConversation }) {
 
   /* ---------- Public --------------------------------------------------------- */
 
-  function open() {
+  function open(id = null) {
+    if (id) {
+      searchLater.cancel();
+      searchInput.value = state.q = state.tag = "";
+    }
     openSheet(dialog);
     showList();
     loadList().then(() => {
+      if (!dialog.open) return;
+      if (id) return openNote(id);
       if (!editor && isWide() && state.notes.length) openNote(state.notes[0].id);
     });
   }

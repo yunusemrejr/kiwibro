@@ -3,6 +3,7 @@
  * approvals, reasoning, chips and error rows.
  */
 
+import { addBranchButton } from "./history.js";
 import { attachmentChips } from "./attachments.js";
 import { renderMarkdown, stableMarkdownEnd } from "./markdown.js";
 import { enhanceRendered, handleRichClick } from "./richblocks.js";
@@ -856,7 +857,7 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
         endTurn();
         startTurn(message);
         root.append(
-          el("div", { class: "msg msg-user" }, [
+          el("div", { class: "msg msg-user", dataset: { seq: message.seq } }, [
             userBubble(message.content || "", message.meta?.goal === true),
             attachmentChips(message.meta?.attachments),
           ]),
@@ -868,7 +869,7 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
       if (Array.isArray(message.meta?.shown_files)) turn.shownFiles.push(...message.meta.shown_files);
 
       const flow = el("div", { class: "assistant-flow" });
-      const article = el("article", { class: "msg msg-assistant" }, [flow]);
+      const article = el("article", { class: "msg msg-assistant", dataset: { seq: message.seq } }, [flow]);
 
       if (message.reasoning) {
         const label = el("span", { class: "reasoning-label", text: "Thought for a moment" });
@@ -934,6 +935,7 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
       }
 
       if (article.querySelector(".md, .tool, .reasoning, .sense-trace")) {
+        if (!calls?.length) addBranchButton(article, message.id);
         root.append(article);
         turn.flow = flow;
       }
@@ -1179,11 +1181,13 @@ export function createChatView({ root, transcript, resolveApproval, onRetry, onS
       // instead of duplicating a second inline Sense banner above the reply text.
       window.dispatchEvent(new CustomEvent("kiwibro:sense-state", { detail: { reading: trace, streaming: false } }));
     },
-    finishDone({ aborted = false, steered = [], acted = "", shownFiles = [] } = {}) {
+    finishDone({ messageId, aborted = false, steered = [], acted = "", shownFiles = [] } = {}) {
       if (current && steered.length) appendChip(current, senseChip(steered));
       if (current && ACTED[acted]) appendChip(current, actedChip(acted));
       if (current?.brain) current.flow.append(el("div", { class: "msg-brain", text: current.brain }));
+      const article = current?.article;
       finishTurn({ aborted, shownFiles });
+      if (!aborted) addBranchButton(article, messageId);
     },
     prepareRetry() {
       if (!current) return;

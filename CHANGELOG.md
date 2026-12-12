@@ -4,6 +4,14 @@ All notable changes to Kiwibro are documented here.
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-12
+
+- The home screen shows recent chats with short previews. Open Notes or Memory to see saved items. Switching chats keeps unsent text separate in the current tab.
+- Find messages with Ctrl+Shift+F, jump to a question or branch from an answer. Opening a chat loads the newest 16 turns. The full conversation remains available for export.
+- Long-chat recall quotes the passage containing matching terms and can recover the answer to an older question. The context budget accounts for caller guidance and calibration before adding excerpts.
+- Branches carry the activity ledger through the chosen reply. Global search and home previews leave out private chats.
+
+
 - Basil-1B runs as a helper model. Its checkpoint folder is found beside the GGUF models, started by the direct engine in a private CPU PyTorch environment (`scripts/install_basil.sh`, `scripts/basil_server.py`) and spoken to through the same OpenAI-style endpoint as llama-server. Thinking is off unless asked, it takes no tools, and deleting it in Models removes the whole folder.
 - Native packs can declare a checksum-bound speculative draft (`dflash`, `dflash2`, `eagle3` and related types). Kiwibro starts without the draft when the server fails with it and reports its state in `GET /api/mind`.
 - Tool calls in a correction round that only asks for more words are dropped, so a small model cannot rerun finished work and change it.

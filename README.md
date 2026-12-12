@@ -45,6 +45,11 @@ itself with [llama.cpp](https://github.com/ggml-org/llama.cpp); no other app is 
 - **Memory and notes.** Facts about you are learned in the background and found again by
   words or by meaning. Kiwibro keeps a notebook it can write to and read from, and so
   can you.
+- **Find a reply and branch from it.** Press **Ctrl+Shift+F** to search messages on this
+  computer. In an open chat, leave the search blank to browse your questions. Select a
+  result and choose *Branch here* to continue from that reply in a separate chat. A
+  branch copies history through that point. Files keep their current contents.
+  Private chats are searchable only from inside the chat.
 - **Long chats stay sharp.** Older turns are summarised, the exact words of an earlier
   exchange come back when you ask about it, and the model never re-reads what it has
   already read.

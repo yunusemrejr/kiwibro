@@ -150,8 +150,11 @@ export const api = {
   searchConversations: (q, { signal } = {}) =>
     request(`/api/conversations/search?q=${encodeURIComponent(q)}`, { signal }),
   // warm: false reads a chat without prefilling its history for a next turn (export).
-  conversation: (id, { warm = true } = {}) =>
-    request(`/api/conversations/${encodeURIComponent(id)}${warm ? "" : "?warm=0"}`),
+  conversation: (id, { warm = true, window, signal } = {}) =>
+    request(`/api/conversations/${encodeURIComponent(id)}${query({ warm: warm ? null : 0, window })}`, { signal }),
+  exchanges: (params, signal) => request("/api/exchanges" + query(params), { signal }),
+  branchReply: (id, reply_id) =>
+    request(`/api/conversations/${encodeURIComponent(id)}/fork`, { method: "POST", body: { reply_id } }),
   patchConversation: (id, patch) =>
     request(`/api/conversations/${encodeURIComponent(id)}`, { method: "PATCH", body: patch }),
   deleteConversation: (id) =>

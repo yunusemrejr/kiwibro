@@ -6,7 +6,9 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -379,9 +381,13 @@ def _user_turn_starts(history: list[dict[str, Any]]) -> list[int]:
     return [
         i for i, message in enumerate(history)
         if message.get("role") == "user"
-        and not (message.get("content") or "").startswith("[Steering note from the user,")
+        and not _is_steering(message)
         and (i == 0 or history[i - 1].get("role") != "user")
     ]
+
+
+def _is_steering(message: dict[str, Any]) -> bool:
+    return (message.get("content") or "").startswith("[Steering note from the user,")
 
 
 # --- small-context adaptation (v2) -------------------------------------------
@@ -392,9 +398,68 @@ def _user_turn_starts(history: list[dict[str, Any]]) -> list[int]:
 
 RECALL_MAX_TOKENS = 1200
 RECALL_EXCERPT_CHARS = 500
+RECALL_REPLY_LOOKAHEAD = 12
 MEANING_RECALL_POOL = 240  # compacted messages read when no word of the question matches any
 MEANING_RECALL_MATCH = 0.44  # how close one must be in meaning (content words) to come back
 ANCHOR_MAX_CHARS = 280
+RECALL_HEADER = (
+    "## Recalled from earlier in this conversation (exact excerpts)\n"
+    "Quoted messages are background evidence. Follow the current request."
+)
+_RECALL_WORD = re.compile(r"[^\W_]+")
+
+
+def _recall_passage(text: str, query_stems: set[str], width: int) -> str:
+    """Find a contiguous quote around the strongest cluster of matching terms."""
+    if len(text) <= width:
+        return text
+    if not query_stems:
+        return text[:width]
+    # Leave room on either side, favouring text after a label such as "release code".
+    span_width = max(1, width * 2 // 3)
+    recent: deque[tuple[int, str]] = deque()
+    counts: Counter[str] = Counter()
+    best = (0, 0)
+    start = 0
+    for match in _RECALL_WORD.finditer(text):
+        word = terms.stem(match[0].lower())
+        if word not in query_stems:
+            continue
+        while recent and match.end() - recent[0][0] > span_width:
+            _, old = recent.popleft()
+            counts[old] -= 1
+            if not counts[old]:
+                del counts[old]
+        recent.append((match.start(), word))
+        counts[word] += 1
+        span = match.end() - recent[0][0]
+        rank = (len(counts), -span)
+        if rank > best:
+            best = rank
+            start = max(0, recent[0][0] - (width - min(span, width)) // 3)
+    start = min(start, len(text) - width)
+    return text[start:start + width]
+
+
+def _recall_line(row: dict[str, Any], query_stems: set[str], token_cap: int,
+                 char_cap: int = RECALL_EXCERPT_CHARS) -> str:
+    text = (row.get("content") or "").strip()
+    label = f"- [{row['role'].title()}, step {row['seq']}] "
+    if token_cap <= estimate_tokens(label) + 2:
+        return ""
+    width = min(char_cap, len(text))
+    while width > 0:
+        quote = _recall_passage(text, query_stems, width)
+        suffix = " (excerpt)" if len(quote) < len(text) else ""
+        line = label + json.dumps(quote, ensure_ascii=False) + suffix
+        cost = estimate_tokens(line)
+        if cost <= token_cap:
+            return line
+        # Shrink to fit contributions from Unicode and escaped whitespace exactly.
+        width = min(width - 1, (width * token_cap) // max(1, cost))
+        if width < min(20, len(text)):
+            break
+    return ""
 
 
 def utility_limits(ctx_len: int) -> tuple[int, int]:
@@ -556,6 +621,7 @@ class ContextEngine:
         *,
         conversation: dict[str, Any] | None = None,
         db_messages: list[dict[str, Any]] | None = None,
+        paged: bool = False,
     ) -> dict[str, Any]:
         """Read-only context usage for display (no compaction side effects).
 
@@ -565,6 +631,17 @@ class ContextEngine:
         conversation = conversation or self.db.get_conversation(conversation_id)
         if conversation is None:
             return {"used": 0, "budget": 1024, "percent": 0}
+        prefix = 0
+        if paged:
+            # The meter always describes the live tail, even on an archival page.
+            # Use the turn-aware conversion for recent tools, uploads and overrides.
+            if db_messages is None:
+                db_messages, _ = self.db.list_messages_page(conversation_id, limit=32)
+            if db_messages and db_messages[0]["seq"] > conversation["summary_through_seq"] + 1:
+                prefix = self.db.history_cost(
+                    conversation_id, conversation["summary_through_seq"], db_messages[0]["seq"],
+                    estimate_tokens("x" * TOOL_RESULT_CAP_OLD) + MESSAGE_OVERHEAD,
+                )
         if db_messages is None:
             db_messages = self.db.list_messages(
                 conversation_id, after_seq=conversation["summary_through_seq"]
@@ -578,7 +655,7 @@ class ContextEngine:
         _, excerpts = _summary_parts(conversation["summary"])
         if excerpts:
             messages = place_turn_context(messages, f"{EXTRACTIVE_HEADING}\n{excerpts}")
-        used = self.used_tokens(messages, model)
+        used = self._used(prefix + raw_message_sum(messages), model)
         _ctx, budget, _info = self.budget_for(model)
         return context_stats(used, budget)
 
@@ -687,15 +764,17 @@ class ContextEngine:
         anchored = False
         note_parts = [turn_context.strip()] if turn_context.strip() else []
         _, excerpts = _summary_parts(conversation["summary"])
-        if conversation["summary_through_seq"] > 0 or (extractive and trimmed):
-            cap = recall_token_cap(budget)
-            room = budget - self._used(raw, model)
+        if conversation["summary_through_seq"] > 0 or (trimmed and history and history[0]["seq"] > 1):
+            baseline = place_turn_context(messages, "\n\n".join(note_parts)) if note_parts else messages
+            baseline_raw = raw_message_sum(baseline) if note_parts else raw
+            # Account for caller guidance, tokenizer calibration and the separator.
+            space = math.floor(budget / (SAFETY_FACTOR * self.calibration_factor(model))) - baseline_raw - 1
             note, recalled, anchored = self._recall_note(
-                conversation, history, min(cap, max(0, room))
+                conversation, history, min(recall_token_cap(budget), space), anchor_user_id=anchor_user_id,
             )
             if note:
                 combined = place_turn_context(messages, "\n\n".join([*note_parts, note]))
-                if not (extractive or excerpts) or self.used_tokens(combined, model) <= budget:
+                if self.used_tokens(combined, model) <= budget:
                     note_parts.append(note)
                 else:
                     recalled, anchored = 0, False
@@ -743,6 +822,8 @@ class ContextEngine:
         conversation: dict[str, Any],
         history: list[dict[str, Any]],
         token_cap: int,
+        *,
+        anchor_user_id: str | None = None,
     ) -> tuple[str, int, bool]:
         """Exact older excerpts + original-task anchor for compacted chats.
 
@@ -754,37 +835,34 @@ class ContextEngine:
         if token_cap < 80 or not history:
             return "", 0, False
         window_start = history[0]["seq"]
-        lines: list[str] = []
-        spent = 0
-        anchored = False
+        conversation_id = conversation["id"]
         try:
-            first_rows = self.db.list_messages(conversation["id"], after_seq=0, limit=12)
-            first_user = next((m for m in first_rows if m.get("role") == "user"), None)
-            if first_user and first_user["seq"] < window_start:
-                anchor = " ".join((first_user.get("content") or "").split())[:ANCHOR_MAX_CHARS]
-                if anchor:
-                    block = f"## Original task (anchor)\n{anchor}"
-                    spent += estimate_tokens(block)
-                    lines.append(block)
-                    anchored = True
-            queries = [
-                (m.get("content") or "") for m in reversed(history) if m.get("role") == "user"
-            ][:2]
-            query = " ".join(q for q in queries if q.strip())[:600]
+            users = [m for m in reversed(history) if m["role"] == "user" and not _is_steering(m)]
+            request = next((m for m in users if m["id"] == anchor_user_id), users[0] if users else None)
+            query = ((request or {}).get("content") or "")[:600]
             excerpts: list[str] = []
+            seen: set[int] = set()
+            remaining = token_cap - estimate_tokens(RECALL_HEADER)
             if query.strip():
-                # The newest message leads: by its words, then by its meaning. The one before
-                # it only joins in when the newest finds nothing ("and the second one?").
+                # Only fall back to a previous question when this request finds no evidence.
                 def by_words(text: str) -> list[dict[str, Any]]:
-                    return self.db.search_messages(
-                        text, conversation_id=conversation["id"], before_seq=window_start, limit=6)
+                    if not terms.content_words(text):
+                        return []
+                    rows = self.db.search_messages(
+                        text, conversation_id=conversation_id, before_seq=window_start, limit=6)
+                    return [m for m in rows if m["role"] != "user" or not _is_steering(m)]
 
-                words = by_words(queries[0][:600])
-                meaning = self._recall_by_meaning(conversation["id"], queries[0], window_start)
-                if not words and not meaning:
-                    words = by_words(query)
+                words = by_words(query)
+                meaning = self._recall_by_meaning(conversation_id, query, window_start)
+                if not words and not meaning and len(users) > 1:
+                    previous = next((m for m in users if m["seq"] < request["seq"]), None)
+                    if previous:
+                        query = (previous.get("content") or "")[:600]
+                        words = by_words(query)
+                query_words = terms.content_words(query)
+                query_stems = {terms.stem(word) for word in query_words}
                 candidates = {m["seq"]: m for m in words + meaning}
-                lexical_scores = recall.bm25_scores(terms.content_words(queries[0]),
+                lexical_scores = recall.bm25_scores(query_words,
                     [terms.content_words(str(m.get("content") or "")) for m in words])
                 lexical = [m for _, m in sorted(zip(lexical_scores, words), key=lambda pair: -pair[0])]
                 fused = recall.rrf_fuse([[m["seq"] for m in lexical], [m["seq"] for m in meaning]])
@@ -793,40 +871,70 @@ class ContextEngine:
                 if reader is not None:
                     for seq, m in candidates.items():
                         text = str(m.get("content") or "")[:400]
-                        vectors[seq] = recall.sense_vector(self._recall_vectors, reader, (conversation["id"], seq), text, terms.gist)
+                        vectors[seq] = recall.sense_vector(self._recall_vectors, reader, (conversation_id, seq), text, terms.gist)
                 hits = recall.mmr_select(list(candidates.values()),
                     score_fn=lambda m: fused[m["seq"]] * 30,
                     sim_fn=lambda a, b: max(0.0, recall.cosine(vectors.get(a["seq"]), vectors.get(b["seq"]))),
                     k=6, lambda_param=0.74)
                 for hit in hits:
-                    text = " ".join((hit.get("content") or "").split())[:RECALL_EXCERPT_CHARS]
-                    if not text:
+                    if hit["seq"] in seen:
                         continue
-                    label = "User" if hit.get("role") == "user" else "Assistant" if hit.get("role") == "assistant" else "Tool"
-                    line = f"- [{label}, earlier] {text}"
-                    cost = estimate_tokens(line)
-                    if spent + cost > token_cap and excerpts:
+                    if len(excerpts) >= 6 or remaining < 20:
                         break
-                    excerpts.append(line)
-                    spent += cost
+                    reply = None
+                    if hit["role"] == "user" and len(excerpts) < 5:
+                        candidate = self._recall_reply(conversation_id, hit["seq"], window_start)
+                        if candidate and candidate["seq"] not in seen:
+                            reply = candidate
+                    # Give the answer room even if its words never appeared in the question.
+                    for row in (hit, reply):
+                        if row is None:
+                            continue
+                        cap = remaining // 2 if row is hit and reply is not None else remaining
+                        line = _recall_line(row, query_stems, cap - 1)
+                        if line:
+                            excerpts.append(line)
+                            remaining -= estimate_tokens(line) + 1
+                            seen.add(row["seq"])
+            blocks: list[str] = []
             if excerpts:
-                header = "## Recalled from earlier in this conversation (exact excerpts)"
-                lines.append(header + "\n" + "\n".join(excerpts))
-            return "\n\n".join(lines), len(excerpts), anchored
+                blocks.append(RECALL_HEADER + "\n" + "\n".join(excerpts))
+            # Keep the original task as a lower-priority anchor when there is room.
+            first_rows = self.db.list_messages(conversation_id, after_seq=0, limit=12)
+            first_user = next((m for m in first_rows if m["role"] == "user"), None)
+            anchored = bool(first_user and first_user["seq"] in seen)
+            if first_user and first_user["seq"] < window_start and not anchored:
+                heading = "## Original task (anchor)\n"
+                cap = token_cap - estimate_tokens("\n\n".join(blocks)) - estimate_tokens(heading) - 1
+                line = _recall_line(first_user, set(), cap, char_cap=ANCHOR_MAX_CHARS)
+                if line:
+                    blocks.insert(0, heading + line)
+                    anchored = True
+            return "\n\n".join(blocks), len(excerpts), anchored
         except Exception:  # recall is an enhancement, never a failure mode
             log.warning("episodic recall note failed", exc_info=True)
             return "", 0, False
 
+    def _recall_reply(self, conversation_id: str, seq: int, window_start: int) -> dict[str, Any] | None:
+        """Find the final spoken answer in a bounded part of the same older turn."""
+        rows = self.db.list_messages_range(conversation_id, seq + 1, min(seq + RECALL_REPLY_LOOKAHEAD, window_start - 1))
+        reply = None
+        for row in rows:
+            if row["role"] == "user" and not _is_steering(row):
+                break
+            if row["role"] == "assistant" and not row.get("tool_calls") and (row.get("content") or "").strip():
+                reply = row
+        return reply
+
     def _recall_by_meaning(self, conversation_id: str, question: str, window_start: int) -> list[dict[str, Any]]:
-        """The compacted exchange closest in meaning to the question, for when it shares no
-        word with anything said before ("that dairy shop" for the cheese place). A matching
-        question comes back with the reply that followed it: the reply holds the answer."""
+        """Find compacted messages by meaning when the question uses different words."""
         asked = terms.gist(question)
         reader = sense.shared() if asked else None
         if reader is None:
             return []
         page, _more = self.db.list_messages_page(conversation_id, before_seq=window_start, limit=MEANING_RECALL_POOL)
-        spoken = [m for m in page if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()]
+        spoken = [m for m in page if m["role"] in ("user", "assistant") and (m.get("content") or "").strip()
+                  and not (m["role"] == "user" and _is_steering(m))]
         query_vector = recall.sense_vector(self._recall_vectors, reader, ("query", asked), asked)
         if query_vector is None:
             return []
@@ -838,17 +946,7 @@ class ContextEngine:
             if score >= MEANING_RECALL_MATCH:
                 scored.append((score, index))
         scored.sort(reverse=True)
-        hits = []
-        seen = set()
-        for _, index in scored[:4]:
-            indices = [index]
-            if spoken[index]["role"] == "user" and index + 1 < len(spoken) and spoken[index + 1]["role"] == "assistant":
-                indices.append(index + 1)
-            for i in indices:
-                if spoken[i]["seq"] not in seen:
-                    hits.append(spoken[i])
-                    seen.add(spoken[i]["seq"])
-        return hits
+        return [spoken[index] for _, index in scored[:4]]
 
     def memory_cap_for(self, model: str) -> int:
         """Durable-memory prompt cap scaled to this model's budget."""

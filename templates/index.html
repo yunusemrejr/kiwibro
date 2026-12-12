@@ -33,6 +33,7 @@
   <link rel="stylesheet" href="/static/css/showfiles.css">
   <link rel="stylesheet" href="/static/css/sense_ui.css">
   <link rel="stylesheet" href="/static/css/studio.css">
+  <link rel="stylesheet" href="/static/css/history.css">
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true" focusable="false">
@@ -173,9 +174,17 @@
       <div class="scrim" id="scrim" hidden></div>
 
       <main class="main" id="main">
+        <nav id="thread-bar" class="thread-bar" aria-label="Chat navigation" hidden>
+          <span id="thread-name"></span>
+          <button type="button" id="thread-latest" hidden>Back to latest</button>
+          <button type="button" id="thread-find" aria-label="Find in chat" title="Find in chat (Ctrl+Shift+F)">
+            <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span>Find in chat</span>
+          </button>
+        </nav>
         <div class="transcript" id="transcript" role="log" aria-label="Conversation">
           <div class="ledger-shell" id="ledger-shell">
             <aside class="marginalia" id="workbench-inspector" aria-label="Kiwi Sense live telemetry" hidden>
+              <nav id="thread-outline" aria-label="Questions on this page" hidden></nav>
               <div class="marg-top">
                 <span class="marg-label">Kiwi Sense</span>
                 <span class="marg-status" id="ins-sense-engine"></span>
@@ -207,31 +216,17 @@
 
             <div class="chat" id="chat">
               <section class="empty" id="empty-state" aria-labelledby="empty-title">
-                <div class="desk-lead">
-                  <h1 class="desk-heading" id="empty-title">Kiwibro</h1>
-                  <p class="desk-runtime-inline" id="hero-machine-status">Ready on this machine</p>
-                </div>
-                <button class="hero-setup" id="hero-setup" type="button" hidden>
-                  <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
-                  <span id="hero-setup-text"></span>
-                </button>
-
-                <div class="desk-columns" id="desk-columns">
-                  <div class="desk-col">
-                    <div class="desk-col-head">
-                      <h2 class="desk-col-title">Recent notes</h2>
-                      <button class="desk-btn" id="desk-open-notes" type="button">Open notes</button>
-                    </div>
-                    <ul class="desk-list" id="desk-notes-list"></ul>
-                  </div>
-                  <div class="desk-col">
-                    <div class="desk-col-head">
-                      <h2 class="desk-col-title">Remembered locally</h2>
-                      <button class="desk-btn" id="desk-open-memory" type="button">Manage</button>
-                    </div>
-                    <ul class="desk-list" id="desk-memory-list"></ul>
-                  </div>
-                </div>
+                <nav class="desk-nav" aria-label="On this computer">
+                  <button type="button" data-section="recent" aria-pressed="true">Recent chats</button>
+                  <button type="button" data-section="notes" aria-pressed="false">Notes</button>
+                  <button type="button" data-section="memory" aria-pressed="false">Memory</button>
+                  <button class="desk-find" id="find-all" type="button" aria-label="Find messages" title="Find messages (Ctrl+Shift+F)">
+                    <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span>Find messages</span>
+                  </button>
+                </nav>
+                <ul class="desk-list" id="desk-recent-list"></ul>
+                <ul class="desk-list" id="desk-notes-list" hidden></ul>
+                <ul class="desk-list" id="desk-memory-list" hidden></ul>
               </section>
             </div>
           </div>
@@ -245,6 +240,34 @@
           <div class="dock-inner">
             <div class="dock-spacer" aria-hidden="true"></div>
             <div class="dock-composer-col">
+            <div class="desk-lead">
+              <div class="desk-welcome">
+                <h1 class="desk-heading" id="empty-title">What’s on your mind?</h1>
+                <p class="desk-runtime-inline" id="hero-machine-status"></p>
+              </div>
+              <div class="kiwi-hills" aria-hidden="true">
+                <svg viewBox="0 0 360 140" fill="none">
+                  <circle cx="248" cy="58" r="40" fill="var(--sun)"/>
+                  <path d="M40 134 118 83l14 5 42-33 24 21 13-6 36 23 44-35 64 74Z" fill="var(--ridge)"/>
+                  <path d="m144 79 30-24 24 21-16-5-7 4-8-6-6 7-6-1Z" fill="var(--bg)"/>
+                  <path d="M4 136Q56 104 113 106T220 93Q301 66 340 113L353 139H4Z" fill="var(--hill)"/>
+                  <path d="M18 139Q96 114 175 114T284 103Q332 95 354 139Z" fill="var(--bank)"/>
+                  <g stroke="var(--ink-2)" stroke-width="1.6" stroke-linecap="round">
+                    <path d="M119 40q6-2 10 4 1-6 9-9m-48 24q5-2 8 3 1-5 7-6m44-32q4 0 6 3 2-4 6-5"/>
+                  </g>
+                  <g id="bush" fill="var(--leaf)">
+                    <path d="M289 134q-21-51-42-51 9 24 42 51m0 0q-23-29-51-21 13 15 51 21m1 0q-4-58 18-84 5 42-18 84m0 0q7-46 43-56-5 25-43 56m0 0q32-34 58-21-25 20-58 21m0 0q-29-61-10-78 14 27 10 78"/>
+                  </g>
+                  <use href="#bush" transform="translate(193 67) scale(-.5 .55)"/>
+                  <path d="M0 140q125-13 179-9 133-11 181 9" fill="var(--leaf)"/>
+                  <image href="/static/img/kiwibro.svg" width="88" height="88" x="155" y="34"/>
+                </svg>
+              </div>
+            </div>
+            <button class="hero-setup" id="hero-setup" type="button" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
+              <span id="hero-setup-text"></span>
+            </button>
             <div class="dock-hint" id="dock-hint" hidden>
               <span class="status-dot" data-tone="warn" aria-hidden="true"></span>
               <span class="dock-hint-text" id="dock-hint-text"></span>
@@ -310,6 +333,22 @@
   <div class="popover-layer" id="popover-layer"></div>
   <div class="toast-stack" id="toast-stack" role="status" aria-live="polite"></div>
   <div class="sr-only" id="live-status" role="status" aria-live="polite"></div>
+
+  <dialog id="finder" aria-labelledby="finder-title">
+    <div class="finder-head">
+      <h2 id="finder-title">Find messages</h2>
+      <button type="button" class="icon-btn" id="finder-close" aria-label="Close search"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="finder-controls">
+      <input id="finder-input" type="search" maxlength="200" autocomplete="off" aria-label="Search messages" placeholder="Search messages…" autofocus>
+      <select id="finder-role" aria-label="From"><option value="">Anyone</option><option value="user">You</option><option value="assistant">Kiwibro</option></select>
+    </div>
+    <div class="finder-scope">
+      <span id="finder-status" role="status"></span>
+      <button type="button" id="finder-switch">Search all chats</button>
+    </div>
+    <div id="finder-results"></div>
+  </dialog>
 
   <dialog class="palette-dialog" id="command-palette" aria-labelledby="palette-title">
     <div class="palette-box">
@@ -447,6 +486,6 @@
   <script type="module" src="/static/js/app.js"></script>
   <script type="module" src="/static/js/palette.js"></script>
   <script type="module" src="/static/js/sense_panel.js"></script>
-  <script type="module" src="/static/js/workbench.js"></script>
+
 </body>
 </html>

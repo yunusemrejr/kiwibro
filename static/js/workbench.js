@@ -1,15 +1,4 @@
-/**
- * Kiwibro Two-Track Field Ledger & Command-First Local Desk.
- *
- * - Empty Home State: positions the composer at the top of the bench with your
- *   real on-disk Recent notes (preserving line breaks) and Remembered locally
- *   directly beneath it, with zero repeated brand block or empty side panel.
- * - Active Chat State: reveals the Left Marginalia Track beside the turn spine
- *   displaying live Kiwi Sense route confidence, token budget, and genuinely
- *   relevant grounded memories right next to the work they govern.
- */
-
-import { $, el, clear } from "./ui.js";
+import { $, el, clear, icon, relativeTime } from "./ui.js";
 import { api } from "./api.js";
 
 let mainEl = null;
@@ -18,13 +7,6 @@ let margEl = null;
 function isEmptyView() {
   const empty = $("#empty-state");
   return Boolean(empty && !empty.hidden);
-}
-
-function formatGiB(bytes) {
-  const n = Number(bytes) || 0;
-  if (n <= 0) return "";
-  const gb = n / (1024 ** 3);
-  return gb >= 10 ? `${Math.round(gb)} GB` : `${gb.toFixed(1)} GB`;
 }
 
 function formatBudget(tokens) {
@@ -123,12 +105,12 @@ function renderSenseState(reading, { streaming = false } = {}) {
   }
 }
 
-function renderDeskNotes(notes) {
+function renderDeskNotes(notes, openNote) {
   const listEl = $("#desk-notes-list");
   if (!listEl) return;
   clear(listEl);
 
-  const items = Array.isArray(notes) ? notes.slice(0, 4) : [];
+  const items = Array.isArray(notes) ? notes.slice(0, 6) : [];
   if (!items.length) {
     listEl.append(el("li", { class: "desk-empty", text: "No notes yet. Ask Kiwibro to draft or save one." }));
     return;
@@ -141,23 +123,12 @@ function renderDeskNotes(notes) {
       el("span", { class: "desk-row-title", text: title }),
       summary ? el("span", { class: "desk-row-line", text: summary }) : null,
     ]);
-    btn.addEventListener("click", () => {
-      $("#place-notes")?.click();
-      setTimeout(() => {
-        const rows = document.querySelectorAll("#notes-sheet .nt-list button");
-        for (const row of rows) {
-          if (row.textContent?.includes(title)) {
-            row.click();
-            break;
-          }
-        }
-      }, 120);
-    });
+    btn.addEventListener("click", () => openNote(note.id));
     listEl.append(el("li", {}, [btn]));
   }
 }
 
-function renderDeskMemories(memories) {
+function renderDeskMemories(memories, openMemory) {
   const listEl = $("#desk-memory-list");
   if (!listEl) return;
   clear(listEl);
@@ -176,108 +147,75 @@ function renderDeskMemories(memories) {
     const btn = el("button", { class: "desk-row", type: "button" }, [
       el("span", { class: "desk-row-title", text: mem.content || "" }),
     ]);
-    btn.addEventListener("click", () => {
-      $("#memory-btn")?.click();
-      const query = String(mem.content || "").trim().split(/\s+/).slice(0, 4).join(" ");
-      setTimeout(() => {
-        const search = $("#memory-search");
-        if (search && query) {
-          search.value = query;
-          search.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-      }, 120);
-    });
+    btn.addEventListener("click", () => openMemory(mem.content));
     listEl.append(el("li", {}, [btn]));
   }
 }
 
-function renderMachineAndRuntime(boot, lib) {
-  const backendEl = $("#ins-hw-backend");
-  const ramFitEl = $("#ins-ram-fit");
-  const heroStatusEl = $("#hero-machine-status");
-
-  const hw = lib?.hardware || boot?.hardware || {};
-  const engine = boot?.engine || lib?.engine || {};
-  const settings = boot?.settings || {};
-  const workspace = settings.workspace || "~/Kiwibro";
-
-  const engineDetail = String(
-    boot?.runtime?.label ||
-      lib?.runtime?.label ||
-      engine.label ||
-      engine.detail ||
-      engine.gpu ||
-      hw.gpu_name ||
-      "",
-  );
-  let backend = hw.backend || engine.backend || "";
-  if (!backend) {
-    if (/vulkan/i.test(engineDetail)) backend = "Vulkan";
-    else if (/cuda/i.test(engineDetail)) backend = "CUDA";
-    else if (/metal/i.test(engineDetail)) backend = "Metal";
-    else if (/rocm/i.test(engineDetail)) backend = "ROCm";
-    else backend = "CPU";
-  }
-
-  const totalRam = Number(hw.ram_bytes || hw.total_ram_bytes || lib?.memory?.total_bytes || 0);
-  const activeModels = Array.isArray(lib?.models) ? lib.models.filter((m) => m.loaded || m.active) : [];
-  const mindBytes = Number(lib?.mind?.memory_bytes || lib?.mind?.ram_bytes || lib?.mind?.size_bytes || 0);
-  const usedBytes = mindBytes + activeModels.reduce((sum, m) => sum + (Number(m.size_bytes) || 0), 0);
-
-  let memText = "";
-  if (totalRam > 0 && usedBytes > 0) {
-    memText = `${formatGiB(usedBytes)} / ${formatGiB(totalRam)} RAM`;
-  } else if (usedBytes > 0) {
-    memText = `${formatGiB(usedBytes)} active`;
-  } else {
-    memText = engine.ready === false ? "Engine idle" : "Ready";
-  }
-
-  if (backendEl) backendEl.textContent = `${backend} · ${memText}`;
-  if (ramFitEl) ramFitEl.textContent = workspace;
-  if (heroStatusEl) {
-    heroStatusEl.textContent = `${engine.ready === false ? "Engine offline" : `llama.cpp ${backend}`} · ${memText} · ${workspace}`;
-  }
+export function updateMachine(boot) {
+  const workspace = boot.settings?.workspace_mode === "temp" ? "Temporary folder"
+    : (boot.workspace || boot.settings?.workspace || "").replace(/^\/home\/[^/]+(?=\/|$)/, "~");
+  const source = boot.health?.engine === "attached" ? "Model server" : "On this computer";
+  $("#ins-hw-backend").textContent = source;
+  $("#ins-ram-fit").textContent = workspace;
+  const status = $("#hero-machine-status");
+  const count = boot.models?.length;
+  status.textContent = count ? source + " · " + count + (count === 1 ? " model" : " models") : source;
 }
 
-async function hydrateDeskAndMachine() {
-  try {
-    const [boot, mems, notes, lib] = await Promise.all([
-      api.bootstrap().catch(() => null),
-      api.memories().catch(() => null),
-      api.notes ? api.notes().catch(() => null) : Promise.resolve(null),
-      api.library ? api.library().catch(() => null) : Promise.resolve(null),
+export function renderRecent(chats, openChat) {
+  const list = $("#desk-recent-list");
+  clear(list);
+  const recent = chats.filter(c => !c.private && c.message_count > 0)
+    .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at)).slice(0, 5);
+  if (!recent.length) {
+    list.append(el("li", { class: "desk-empty", text: "Chats you start here will appear in this list." }));
+    return;
+  }
+  for (const chat of recent) {
+    const button = el("button", { type: "button", class: "resume-row", on: { click: () => openChat(chat.id) } }, [
+      icon(chat.pinned ? "pin" : "message"),
+      el("span", { class: "resume-text" }, [
+        el("span", { class: "resume-title", text: chat.title || "New chat" }),
+        chat.preview ? el("span", { class: "resume-preview", text: formatNoteSummary(chat.preview) }) : null,
+      ]),
+      el("span", { class: "resume-model", text: chat.model || "" }),
+      el("time", { "data-ts": chat.updated_at, text: relativeTime(chat.updated_at) }),
+      icon("arrow-right"),
     ]);
-    if (boot || lib) renderMachineAndRuntime(boot || {}, lib || {});
-    if (mems && Array.isArray(mems.memories)) renderDeskMemories(mems.memories);
-    if (notes && Array.isArray(notes.notes)) renderDeskNotes(notes.notes);
-  } catch {
-    /* keep static fallback */
+    list.append(el("li", {}, [button]));
   }
 }
 
-async function refreshDeskData() {
-  try {
-    const [mems, notes] = await Promise.all([
-      api.memories().catch(() => null),
-      api.notes ? api.notes().catch(() => null) : Promise.resolve(null),
-    ]);
-    if (mems && Array.isArray(mems.memories)) renderDeskMemories(mems.memories);
-    if (notes && Array.isArray(notes.notes)) renderDeskNotes(notes.notes);
-  } catch {
-    /* ignore */
-  }
-}
-
-function init() {
+export function initWorkbench({openNote, openMemory}) {
   mainEl = $("#main");
   margEl = $("#workbench-inspector");
-
   syncDeskMode();
-
-  $("#desk-open-notes")?.addEventListener("click", () => $("#place-notes")?.click());
-  $("#desk-open-memory")?.addEventListener("click", () => $("#memory-btn")?.click());
-
+  const buttons = [...document.querySelectorAll(".desk-nav [data-section]")];
+  let selected = "recent";
+  let version = 0;
+  async function select(section) {
+    selected = section;
+    const request = ++version;
+    const list = $("#desk-" + section + "-list");
+    for (const button of buttons) {
+      const active = button.dataset.section === section;
+      button.setAttribute("aria-pressed", String(active));
+      $("#desk-" + button.dataset.section + "-list").hidden = !active;
+    }
+    if (section === "recent") return;
+    list.replaceChildren(el("li", { class: "desk-empty", text: "Loading…" }));
+    try {
+      const data = await (section === "notes" ? api.notes() : api.memories());
+      if (version !== request) return;
+      if (section === "notes") renderDeskNotes(data.notes, openNote);
+      else renderDeskMemories(data.memories, openMemory);
+    } catch (error) {
+      if (version === request) list.replaceChildren(el("li", { class: "desk-empty", text: error.message }));
+    }
+  }
+  for (const button of buttons) button.addEventListener("click", () => select(button.dataset.section));
+  const refreshDeskData = () => select(selected);
   const emptyEl = $("#empty-state");
   if (emptyEl) {
     const obs = new MutationObserver(syncDeskMode);
@@ -312,16 +250,10 @@ function init() {
   $("#memory-sheet")?.addEventListener("close", refreshDeskData);
   $("#notes-sheet")?.addEventListener("close", refreshDeskData);
 
-  hydrateDeskAndMachine();
+
 
   if (window.KiwiSensePanel?.getReading) {
     const reading = window.KiwiSensePanel.getReading();
     if (reading) renderSenseState(reading);
   }
-}
-
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", init, { once: true });
-} else {
-  init();
 }

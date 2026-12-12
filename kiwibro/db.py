@@ -434,13 +434,19 @@ class Database:
     def list_conversations(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count "
+                "WITH recent AS (SELECT id FROM conversations WHERE private = 0 AND EXISTS "
+                "(SELECT 1 FROM messages WHERE conversation_id = conversations.id) ORDER BY updated_at DESC LIMIT 5) "
+                "SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count, "
+                "CASE WHEN c.id IN recent THEN (SELECT substr(content,1,200) FROM messages m "
+                "WHERE m.conversation_id = c.id AND role IN ('user','assistant') AND content != '' "
+                "ORDER BY seq DESC LIMIT 1) END AS preview "
                 "FROM conversations c ORDER BY c.pinned DESC, c.updated_at DESC"
             ).fetchall()
         result = []
         for row in rows:
             item = self._conversation(row)
             item["message_count"] = row["message_count"]
+            item["preview"] = row["preview"]
             result.append(item)
         return result
 
@@ -532,7 +538,8 @@ class Database:
         return self._conversation(row) if row else None
 
     def fork_conversation(
-        self, source_id: str, *, through_seq: int | None = None, title: str | None = None
+        self, source_id: str, *, through_seq: int | None = None, title: str | None = None,
+        reply_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Copy a conversation's messages up to ``through_seq`` (default all) into a new one, atomically."""
         now = config.now_iso()
@@ -544,11 +551,20 @@ class Database:
                 if source is None:
                     conn.execute("ROLLBACK")
                     return None
+                if reply_id is not None:
+                    reply = conn.execute(
+                        "SELECT seq FROM messages WHERE conversation_id = ? AND id = ? "
+                        "AND role = 'assistant' AND (tool_calls IS NULL OR tool_calls = '[]')",
+                        (source_id, reply_id),
+                    ).fetchone()
+                    if reply is None:
+                        raise ValueError("This reply is no longer available.")
+                    through_seq = reply["seq"]
                 last_seq = conn.execute(
                     "SELECT COALESCE(MAX(seq), 0) AS seq FROM messages WHERE conversation_id = ?",
                     (source_id,),
                 ).fetchone()["seq"]
-                cut = int(last_seq if through_seq is None else through_seq)
+                cut = int(last_seq if through_seq is None else min(through_seq, last_seq))
                 summary_through = int(source["summary_through_seq"])
                 compacted = summary_through <= cut
                 conn.execute(
@@ -592,6 +608,18 @@ class Database:
                 conn.executemany(
                     "INSERT INTO messages_fts(message_id, conversation_id, content) VALUES (?, ?, ?)",
                     fts_rows,
+                )
+                # The ledger feeds the model's exact history after compaction. Copy it
+                # with the transcript, never including events from the abandoned future.
+                ledger_rows = conn.execute(
+                    "SELECT * FROM ledger WHERE conversation_id = ? AND seq <= ? "
+                    "ORDER BY seq ASC, rowid ASC", (source_id, cut),
+                ).fetchall()
+                conn.executemany(
+                    "INSERT INTO ledger(id, conversation_id, seq, kind, key, detail, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [(_new_id("led"), new_id, row["seq"], row["kind"], row["key"],
+                      row["detail"], row["created_at"]) for row in ledger_rows],
                 )
                 if compacted:
                     segments = conn.execute(
@@ -835,29 +863,107 @@ class Database:
             return []
         return [self._message(row) for row in rows]
 
-    def search_conversations(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
-        """Chats whose messages match ``query``, best match first, with a short snippet of it."""
-        match = fts_query(query)
-        if not match:
+    def find_exchanges(
+        self, query: str, *, conversation_id: str | None = None, role: str = "",
+        limit: int = 40, before_seq: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search visible transcript text. Empty queries browse requests in one chat."""
+        tokens = re.findall(r"[^\W_]+", query, flags=re.UNICODE)
+        if not tokens and (query or not conversation_id):
             return []
-        try:
-            with self.connect() as conn:
-                rows = conn.execute(
-                    "SELECT conversation_id, snippet(messages_fts, 2, '', '', '…', 12) AS snippet "
-                    "FROM messages_fts WHERE messages_fts MATCH ? ORDER BY bm25(messages_fts) LIMIT 400",
-                    (match,),
-                ).fetchall()
-        except sqlite3.Error as exc:  # pragma: no cover - defensive (pre-v2 DB)
-            log.warning("conversation search unavailable: %s", exc)
-            return []
-        found: dict[str, str] = {}
+        params: list[Any] = []
+        if tokens:
+            # Quote every term, including operators. Only the unfinished last word is a prefix.
+            match = " AND ".join(f'"{word}"' for word in tokens)
+            if len(tokens[-1]) >= 2:
+                match += "*"
+            snippet = "snippet(messages_fts, 2, '', '', '…', 22)"
+            source = "messages_fts JOIN messages m ON m.id = messages_fts.message_id"
+            where = "messages_fts MATCH ? AND m.role IN ('user','assistant')"
+            params.append(match)
+            order = "bm25(messages_fts), m.created_at DESC, m.seq DESC"
+        else:
+            snippet = "substr(m.content, 1, 180)"
+            source = "messages m"
+            where = "m.role = 'user'"
+            order = "m.seq DESC"
+        if conversation_id:
+            where += " AND m.conversation_id = ?"
+            params.append(conversation_id)
+        else:
+            where += " AND c.private = 0"
+        if role:
+            where += " AND m.role = ?"
+            params.append(role)
+        if before_seq is not None:
+            where += " AND m.seq < ?"
+            params.append(before_seq)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT c.id, c.title, m.seq, m.role, m.created_at, substr({snippet}, 1, 500) AS snippet "
+                f"FROM {source} JOIN conversations c ON c.id = m.conversation_id "
+                f"WHERE {where} ORDER BY {order} LIMIT ?", [*params, limit],
+            ).fetchall()
+        results = []
         for row in rows:
-            if row["conversation_id"] not in found:
-                snippet = re.sub(r"\*\*|__|`+|(?<!\S)(?:-{3,}|#{1,6})(?!\S)", " ", row["snippet"] or "")
-                found[row["conversation_id"]] = " ".join(snippet.split())
-                if len(found) >= limit:
-                    break
-        return [{"id": cid, "snippet": snippet} for cid, snippet in found.items()]
+            snippet = re.sub(r"\*\*|__|`+|(?<!\S)(?:-{3,}|#{1,6})(?!\S)", " ", row["snippet"] or "")
+            results.append({**dict(row), "snippet": " ".join(snippet.split())})
+        return results
+
+    def search_conversations(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
+        """The best matching visible message in each non-private chat."""
+        found: dict[str, dict[str, Any]] = {}
+        for row in self.find_exchanges(query, limit=400):
+            found.setdefault(row["id"], {key: row[key] for key in ("id", "snippet", "seq")})
+            if len(found) >= limit:
+                break
+        return list(found.values())
+
+    def turn_window(
+        self, conversation_id: str, anchor: int | None, *, before: bool = False, size: int = 16,
+    ) -> tuple[list[dict[str, Any]], dict[str, int | str | None]]:
+        """Page on user turns so tool calls, results and replies travel together."""
+        last = self.last_message_seq(conversation_id)
+        if anchor is not None and anchor > last:
+            raise LookupError("Message no longer available.")
+        with self.connect() as conn:
+            # A search starts at the containing question. Backwards pages end
+            # immediately before the current page, even at a short first page.
+            end = anchor - 1 if before and anchor else last
+            backwards = anchor is None or before
+            count = size if backwards else 1
+            starts = [row[0] for row in conn.execute(
+                "SELECT seq FROM messages WHERE conversation_id = ? AND role = 'user' "
+                "AND content NOT GLOB '[[]Steering note from the user,*' "
+                "AND seq <= ? ORDER BY seq DESC LIMIT ?", (conversation_id, end if backwards else anchor, count),
+            )]
+            start = starts[count - 1] if len(starts) >= count else 1
+            if not backwards:
+                following = conn.execute(
+                    "SELECT seq FROM messages WHERE conversation_id = ? AND role = 'user' "
+                    "AND content NOT GLOB '[[]Steering note from the user,*' "
+                    "AND seq > ? AND seq <= ? ORDER BY seq LIMIT 1 OFFSET ?",
+                    (conversation_id, start, last, size - 1),
+                ).fetchone()
+                if following:
+                    end = following[0] - 1
+        messages = self.list_messages_range(conversation_id, start, end)
+        return messages, {
+            "older": f"before.{start}" if start > 1 else None,
+            "newer": end + 1 if end < last else None,
+        }
+
+    def history_cost(self, conversation_id: str, after: int, before: int, tool_cap: int) -> int:
+        """Approximate older prompt cost without materializing tool output or reasoning."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT SUM(CASE WHEN role='tool' THEN MIN(?, COALESCE(est_tokens, ?)) "
+                "ELSE COALESCE(est_tokens, 4 + (length(content) + 2) / 3) END) "
+                "FROM messages WHERE conversation_id = ? AND seq > ? AND seq < ? "
+                "AND role IN ('user', 'assistant', 'tool')",
+                (tool_cap, tool_cap, conversation_id, after, before),
+            ).fetchone()
+        return int(row[0] or 0)
 
     def message_token_rows(
         self, conversation_id: str, after_seq: int = 0

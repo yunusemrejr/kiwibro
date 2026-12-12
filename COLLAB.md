@@ -700,3 +700,10 @@ extraction prompts 32 → 5 existing memories (3,568 → 2,002 chars). Suite: 96
 4 skipped. Live UI checks on an isolated instance (:8790, copy of the user's data):
 content search, Retry on an unanswered chat (no duplicate stored), Private pill + shield,
 export menu item. LM Studio was offline, so no live model turns this session.
+
+
+## Codex — conversation history (done 2026-12-12)
+
+UI, API, database and context changes integrated. Focused backend checks passed (115)
+and the Chrome mock suite passed (22). New contracts in docs/API.md cover exchange
+search, turn windows, limited chat previews and reply-based forks. No schema migration.
